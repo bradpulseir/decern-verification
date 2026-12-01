@@ -1,0 +1,19 @@
+DECERN PUBLIC CHALLENGE ARTIFACTS MANIFEST v1.2.1 (SHA-256)
+==============================================================================
+Generated (Pacific first): 2026-11-30 17:12 PT / 2026-12-01 01:12 UTC
+Release Version          : v1.2.1 (offline staging; zero git pushes or deploys)
+Gate 1 (INRIA ProVerif)  : PASS (Proverif 2.05, 3/3 queries proven true, exit 0)
+  Query 1 RESULT         : RESULT not event(DecernReleasedCoSignature(tx(ch,tgt,rcpt,amt,op_delegatecall),nonce_3)) is true.
+  Query 2 RESULT         : RESULT not event(DecernReleasedCoSignature(tx(chain_mainnet,tgt,rcpt,amt,op),nonce_3)) is true.
+  Query 3 RESULT         : RESULT inj-event(DecernReleasedCoSignature(raw_tx_bytes,nonce_3)) ==> (inj-event(Approver1Approved(raw_tx_bytes,nonce_3)) && inj-event(Approver2Approved(raw_tx_bytes,nonce_3))) || (inj-event(Approver1Approved(raw_tx_bytes,nonce_3)) && inj-event(Approver3Approved(raw_tx_bytes,nonce_3))) || (inj-event(Approver2Approved(raw_tx_bytes,nonce_3)) && inj-event(Approver3Approved(raw_tx_bytes,nonce_3))) is true.
+Gate 2 (QA & Fuzz Suite) : PASS (72/72 QA checks + 239 runtime type checks + 6 positive + 99 hostile fuzz vectors, 0 false accepts, 0 tracebacks)
+Gate 3 (Airlock V2)      : PASS (feat/airlock-v2-attack-arena 85519705bb52a84f138e0b18a5da2bd9e8e84bdb, 21/21 green)
+==============================================================================
+FILENAME                                         BYTES  SHA256
+decern_boundary.pv                                7496  d056b8620fc6d437a62822197ff1fc467ed831cc8780af6a322d72973f161199
+sample_authorized_receipt.json                   12164  f64c0b3a6255b29d1abb22a7f945dde751c091cd11c260d8b7c938a2846145c8
+sample_blocked_delegatecall_receipt.json         12172  8b0d1a14405dad1826c7384a10354c5879d1aa5e3aee9c2bd0361535d9cfbf92
+sample_tampered_receipt.json                     12164  5200bfcc6976297a8408bc9a26892f06466bc7495a0b7f0f2d98a93526669e9d
+verify_decern_boundary.py                        43774  9c6b63822ed1729be0a3087e46ce6e950adb0144cc2fdb071fa359f411f8ee15
+verify_decern_receipt.py                         55265  1e087a8054284c536f3f808d8abb90742eb888821b90ce4a2aa0d3da15bf5907
+==============================================================================

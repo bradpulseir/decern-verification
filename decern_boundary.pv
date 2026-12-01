@@ -1,0 +1,165 @@
+(* decern_boundary.pv (v1.2.1) - Public Black-Box Symbolic Protocol Model      *)
+(* Verified with INRIA ProVerif 2.05.                                          *)
+(* Models cross-domain raw-byte co-signing separation on public Dolev-Yao      *)
+(* channel c between an untrusted caller/UI/agent, a 2-of-3 ML-DSA-65          *)
+(* approver registry, and the isolated Decern signing gate:                    *)
+(*   1. Domain separation: tag_pq_approval vs. tag_gate_cosig.                 *)
+(*   2. Structured wire reconstruction: tx(chain_id, target, recipient,        *)
+(*      amount, op_flag) rejecting op_delegatecall and cross-chain mismatches. *)
+(*   3. 2-of-3 approver set rejecting duplicate approver slots.                *)
+(*   4. Untrusted candidate_nonce gated via stateful table consumed_nonces     *)
+(*      with atomic single-claim uniqueness.                                   *)
+(* Public boundary reference only; U.S. provisional patent 64/130,485 pending. *)
+
+free c: channel.
+
+type skey.
+type pkey.
+type domain_tag.
+type op_mode.
+type approver_slot.
+
+const tag_pq_approval: domain_tag [data].
+const tag_gate_cosig: domain_tag [data].
+
+const op_call: op_mode [data].
+const op_delegatecall: op_mode [data].
+
+const slot_a1: approver_slot [data].
+const slot_a2: approver_slot [data].
+const slot_a3: approver_slot [data].
+
+const chain_sepolia: bitstring [data].
+const chain_mainnet: bitstring [data].
+const policy_usdc_treasury: bitstring [data].
+
+fun pk(skey): pkey.
+fun sign_mldsa65(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; checksign_mldsa65(sign_mldsa65(m, k), pk(k)) = m.
+
+fun sha256(bitstring): bitstring.
+fun tx(bitstring, bitstring, bitstring, bitstring, op_mode): bitstring [data].
+fun intent_tuple(bitstring, bitstring, bitstring): bitstring [data].
+fun domain_wrap(domain_tag, bitstring): bitstring [data].
+
+table consumed_nonces(bitstring).
+
+event NonceClaimedOnce(bitstring, bitstring).
+event Approver1Approved(bitstring, bitstring).
+event Approver2Approved(bitstring, bitstring).
+event Approver3Approved(bitstring, bitstring).
+event DecernReleasedCoSignature(bitstring, bitstring).
+
+(* Atomic database PRIMARY KEY / UNIQUE claim invariant (Airlock ReceiverStore): *)
+(* A nonce inserted into consumed_nonces is claimed by at most one session id.   *)
+restriction n: bitstring, claim_id1: bitstring, claim_id2: bitstring;
+  event(NonceClaimedOnce(n, claim_id1)) && event(NonceClaimedOnce(n, claim_id2)) ==> claim_id1 = claim_id2.
+
+(* Security Property 1: Disguised op_delegatecall is NEVER co-signed. *)
+query ch: bitstring, tgt: bitstring, rcpt: bitstring, amt: bitstring, nonce: bitstring;
+  event(DecernReleasedCoSignature(tx(ch, tgt, rcpt, amt, op_delegatecall), nonce)) ==> false.
+
+(* Security Property 2: Cross-chain replay (mainnet vs sepolia) is NEVER co-signed. *)
+query tgt: bitstring, rcpt: bitstring, amt: bitstring, op: op_mode, nonce: bitstring;
+  event(DecernReleasedCoSignature(tx(chain_mainnet, tgt, rcpt, amt, op), nonce)) ==> false.
+
+(* Security Property 3: Injective 2-of-3 Quorum & Wire Equivalence.            *)
+(* Every released co-signature on (raw_tx_bytes, nonce) requires an injective  *)
+(* distinct 2-of-3 quorum of honest approvers on that exact (raw_tx_bytes,     *)
+(* nonce), even when candidate_nonce is supplied by the untrusted attacker.    *)
+query raw_tx_bytes: bitstring, nonce: bitstring;
+  inj-event(DecernReleasedCoSignature(raw_tx_bytes, nonce)) ==>
+    ((inj-event(Approver1Approved(raw_tx_bytes, nonce)) &&
+      inj-event(Approver2Approved(raw_tx_bytes, nonce))) ||
+     (inj-event(Approver1Approved(raw_tx_bytes, nonce)) &&
+      inj-event(Approver3Approved(raw_tx_bytes, nonce))) ||
+     (inj-event(Approver2Approved(raw_tx_bytes, nonce)) &&
+      inj-event(Approver3Approved(raw_tx_bytes, nonce)))).
+
+let Approver1(skA1: skey, honest_tx: bitstring, nonce: bitstring) =
+  let digest = sha256(intent_tuple(policy_usdc_treasury, honest_tx, nonce)) in
+  event Approver1Approved(honest_tx, nonce);
+  out(c, (slot_a1, sign_mldsa65(domain_wrap(tag_pq_approval, digest), skA1))).
+
+let Approver2(skA2: skey, honest_tx: bitstring, nonce: bitstring) =
+  let digest = sha256(intent_tuple(policy_usdc_treasury, honest_tx, nonce)) in
+  event Approver2Approved(honest_tx, nonce);
+  out(c, (slot_a2, sign_mldsa65(domain_wrap(tag_pq_approval, digest), skA2))).
+
+let Approver3(skA3: skey, honest_tx: bitstring, nonce: bitstring) =
+  let digest = sha256(intent_tuple(policy_usdc_treasury, honest_tx, nonce)) in
+  event Approver3Approved(honest_tx, nonce);
+  out(c, (slot_a3, sign_mldsa65(domain_wrap(tag_pq_approval, digest), skA3))).
+
+(* Untrusted caller/agent submits candidate_tx, candidate_nonce, and two       *)
+(* approver slots over attacker-controlled channel c. Gate reconstructs        *)
+(* structured tx fields, blocks op_delegatecall and wrong chain_id, rejects    *)
+(* duplicate approver slots, verifies tag_pq_approval domain tags, checks      *)
+(* stateful table consumed_nonces(candidate_nonce), and signs under            *)
+(* tag_gate_cosig so gate signatures can never be confused with approvals.     *)
+let DecernBoundaryGate(
+  pkA1: pkey,
+  pkA2: pkey,
+  pkA3: pkey,
+  skGate: skey,
+  allowed_target: bitstring,
+  allowed_recipient: bitstring
+) =
+  in(c, (
+    candidate_tx: bitstring,
+    candidate_nonce: bitstring,
+    s1: approver_slot,
+    sig1: bitstring,
+    s2: approver_slot,
+    sig2: bitstring
+  ));
+  let tx(cand_chain, cand_target, cand_recipient, cand_amount, cand_op) = candidate_tx in
+  if cand_chain = chain_sepolia &&
+     cand_target = allowed_target &&
+     cand_recipient = allowed_recipient &&
+     cand_op = op_call &&
+     s1 <> s2 then
+  let pk1 = (if s1 = slot_a1 then pkA1 else if s1 = slot_a2 then pkA2 else pkA3) in
+  let pk2 = (if s2 = slot_a1 then pkA1 else if s2 = slot_a2 then pkA2 else pkA3) in
+  let valid_slots =
+    (s1 = slot_a1 || s1 = slot_a2 || s1 = slot_a3) &&
+    (s2 = slot_a1 || s2 = slot_a2 || s2 = slot_a3) in
+  if valid_slots = true then
+  let domain_wrap(=tag_pq_approval, d1) = checksign_mldsa65(sig1, pk1) in
+  let domain_wrap(=tag_pq_approval, d2) = checksign_mldsa65(sig2, pk2) in
+  let reconstructed_digest = sha256(intent_tuple(policy_usdc_treasury, candidate_tx, candidate_nonce)) in
+  if d1 = reconstructed_digest && d2 = reconstructed_digest then
+  get consumed_nonces(=candidate_nonce) in
+    0
+  else
+    new claim_session_id: bitstring;
+    insert consumed_nonces(candidate_nonce);
+    event NonceClaimedOnce(candidate_nonce, claim_session_id);
+    event DecernReleasedCoSignature(candidate_tx, candidate_nonce);
+    out(c, sign_mldsa65(domain_wrap(tag_gate_cosig, reconstructed_digest), skGate)).
+
+process
+  new skA1: skey;
+  new skA2: skey;
+  new skA3: skey;
+  new skGate: skey;
+  new allowed_target: bitstring;
+  new allowed_recipient: bitstring;
+  let pkA1 = pk(skA1) in
+  let pkA2 = pk(skA2) in
+  let pkA3 = pk(skA3) in
+  let pkGate = pk(skGate) in
+  out(c, (pkA1, pkA2, pkA3, pkGate, allowed_target, allowed_recipient));
+  (
+    !(
+      new honest_amount: bitstring;
+      new single_use_nonce: bitstring;
+      let honest_tx = tx(chain_sepolia, allowed_target, allowed_recipient, honest_amount, op_call) in
+      out(c, (honest_tx, single_use_nonce));
+      ( Approver1(skA1, honest_tx, single_use_nonce)
+      | Approver2(skA2, honest_tx, single_use_nonce)
+      | Approver3(skA3, honest_tx, single_use_nonce) )
+    )
+  |
+    !DecernBoundaryGate(pkA1, pkA2, pkA3, skGate, allowed_target, allowed_recipient)
+  )
