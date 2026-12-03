@@ -1,41 +1,36 @@
 #!/usr/bin/env python3
 """
-verify_decern_receipt.py (v1.2.1)
+verify_decern_receipt.py (v1.3.0)
 Standalone offline verifier for Decern Stage-0 Sepolia counterparty receipts.
 
 Requires only the Python 3 standard library (zero external dependencies) so
-external security reviewers can verify Stage-0 counterparty receipts or bundles
-offline, including full cryptographic NIST FIPS 204 ML-DSA-65 verification.
-
-Verifies:
+external security reviewers can verify Stage-0 v2 counterparty receipts or
+bundles offline, including:
 1. File size limits (1 MiB cap), pre-parse JSON nesting depth (max 32), strict
    ASCII identifier tokens ([A-Za-z0-9._:-], banning '|', '=', ',', and spaces),
    lone UTF-16 surrogate rejection, disabled CLI prefix abbreviations, and strict
    JSON parsing rejecting duplicate keys, floats, scientific notation, NaN,
    Infinity, >40-digit ints, null fields, and unknown keys.
-2. Schema, prototype stage notice, Sepolia network identifier ('ethereum-sepolia'),
-   and chain ID (11155111).
-3. Closed enum sets on action.envelope_kind and action.operation, strict
-   safe_operation coupling ('call' required on authorized safe_eip712_tx; null
-   required on unsigned_eip1559_tx), and Stage-0 institutional policy caps
-   (enforced by default even under --allow-custom-signer unless --allow-custom-policy
-   is explicitly supplied).
-4. Minimum 2-of-3 quorum enforcement (threshold_required in [2, 4096] on all
-   receipts; valid_approvals_verified >= 2 and >= 2 strictly sorted distinct
-   approver IDs on authorized receipts; 0 signing attempts and non-contradictory
-   quorum counts on blocked_pre_signing receipts).
-5. Freshness checks (--now-unix-secs, --max-age-secs; refusing --max-age-secs
-   without --now-unix-secs) and replay checks (--seen-sessions-file normalizing
-   32-byte hex digests across case and 0x/0X prefixes while keeping scenario_id
-   case-sensitive, plus within-bundle uniqueness).
-6. Byte-for-byte canonical SHA-256 integrity commitment
-   ('receipt_integrity_sha256') over stage_notice, reconstructed EVM action
-   semantics, and quorum metadata.
-7. Default public-key SHA-256 trust-anchor pinning to the official Decern
-   Stage-0 signer key (6eabf8cebc2885d4c1b9cb238932b9c1dc841648da6891ba2d76913c3e2d90a5,
-   overrideable only via explicit --pin-pubkey-sha256 or --allow-custom-signer)
-   with honest key-pinning status reporting and full NIST FIPS 204 ML-DSA-65
-   cryptographic signature verification.
+2. Schema dispatch rejecting single-seal v1 downgrades by default unless
+   --allow-legacy-v1-receipt is explicitly passed.
+3. Pure-Python Ethereum Keccak-256 (24-round Keccak-f[1600], 0x01 pad) and raw
+   EVM wire-proof verification: independently recomputes Safe v1.4.1 EIP-712
+   safeTxHash or canonical type-2 unsigned EIP-1559 RLP + ABI calldata parameters
+   from wire_proof and requires 100% agreement with action and signable_digest_hex.
+4. Subprocess key-isolation and durable replay metadata checks, minimum 2-of-3
+   quorum enforcement, Stage-0 policy caps (decoupled from --allow-custom-signer),
+   freshness checks (--now-unix-secs, --max-age-secs), and hex-normalized replay
+   tracking (--seen-sessions-file).
+5. Length-prefixed canonical SHA-256 receipt integrity commitment over all 41
+   v2 fields.
+6. Dual-family post-quantum signature verification requiring BOTH:
+   (a) NIST FIPS 204 ML-DSA-65 primary lattice signature, AND
+   (b) NIST FIPS 205 SLH-DSA-SHA2-128s stateless SHA-256 hash-based backup
+       co-signature (zero lattice assumptions),
+   pinned by default to the official Decern Stage-0 v2 trust anchors.
+
+Tip: Pass '--' before untrusted receipt file paths so leading-dash filenames
+cannot be parsed as CLI flags.
 """
 
 from __future__ import annotations
@@ -46,30 +41,61 @@ import dataclasses
 import hashlib
 import hmac
 import json
+import os
 import pathlib
+import stat
+import struct
 import sys
 import unicodedata
 from typing import Any, NoReturn
 
-VERIFIER_VERSION = "1.2.1"
-RECEIPT_SCHEMA = "decern.stage0.counterparty_receipt.v1"
-BUNDLE_SCHEMA = "decern.stage0.trial_bundle.v1"
-SEAL_DOMAIN_TAG = "decern.stage0.receipt.seal.v1"
+VERIFIER_VERSION = "1.3.0"
+
+RECEIPT_SCHEMA_V2 = "decern.stage0.counterparty_receipt.v2"
+BUNDLE_SCHEMA_V2 = "decern.stage0.trial_bundle.v2"
+MLDSA_DOMAIN_TAG_V2 = "decern.stage0.receipt.mldsa65.v2"
+SLH_DOMAIN_TAG_V2 = "decern.stage0.receipt.slh_dsa_sha2_128s.v2"
+STAGE0_PROTOTYPE_NOTICE_V2 = (
+    "Zero-custody Stage-0 Sepolia shadow trial receipt v2 "
+    "(dual-PQ + raw EVM wire proof). Prototype only; never custody real value."
+)
+
+RECEIPT_SCHEMA_V1 = "decern.stage0.counterparty_receipt.v1"
+BUNDLE_SCHEMA_V1 = "decern.stage0.trial_bundle.v1"
+SEAL_DOMAIN_TAG_V1 = "decern.stage0.receipt.seal.v1"
 STAGE0_PROTOTYPE_NOTICE_V1 = (
     "Zero-custody Stage-0 Sepolia shadow trial receipt. "
     "Prototype only; never custody real value."
 )
+
 SEPOLIA_NETWORK_ID = "ethereum-sepolia"
 SEPOLIA_CHAIN_ID = 11_155_111
-DEFAULT_STAGE0_SIGNER_PUBKEY_SHA256 = (
+
+DEFAULT_STAGE0_MLDSA65_PUBKEY_SHA256 = (
+    "45c465b1b334f135a84a0ba079d2420d5cc2c7d171f0d17bb41e9c67594e5b1b"
+)
+DEFAULT_STAGE0_SLH_PUBKEY_SHA256 = (
+    "3b2cedfd0dae3c27ea8f3d284ce9041043aa7c22662ca4bf3685f86d4f48ab5d"
+)
+LEGACY_V1_STAGE0_MLDSA65_PUBKEY_SHA256 = (
     "6eabf8cebc2885d4c1b9cb238932b9c1dc841648da6891ba2d76913c3e2d90a5"
 )
+
 MIN_QUORUM_THRESHOLD = 2
 MAX_APPROVERS = 4_096
 ZERO_ADDRESS_HEX = "0x" + "00" * 20
 ZERO_DIGEST_HEX = "0x" + "00" * 32
+ZERO_SESSION_HEX = "00" * 16
+ZERO_NONCE_HEX = "00" * 32
 
 MAX_FILE_BYTES = 1_048_576  # 1 MiB fail-closed pre-read file cap
+_WINDOWS_DEVICE_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+MAX_WIRE_HEX_BYTES = 65_536
+MAX_RLP_TX_BYTES = 131_072
 MAX_JSON_DEPTH = 32
 MAX_INT_DIGITS = 40
 DEFAULT_MAX_AGE_SECS = 86_400
@@ -78,7 +104,6 @@ MIN_VALID_UNIX_SECS = 1_577_836_800  # 2020-01-01T00:00:00Z
 MAX_VALID_UNIX_SECS = 4_102_444_800  # 2100-01-01T00:00:00Z
 
 U8_MAX = (1 << 8) - 1
-U16_MAX = (1 << 16) - 1
 U64_MAX = (1 << 64) - 1
 U128_MAX = (1 << 128) - 1
 
@@ -88,7 +113,10 @@ IDENTIFIER_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
 )
 
-ALLOWED_ENVELOPE_KINDS = frozenset({"safe_eip712_tx", "unsigned_eip1559_tx"})
+ALLOWED_AUTHORIZED_ENVELOPES = frozenset({"safe_eip712_tx", "unsigned_eip1559_tx"})
+ALLOWED_BLOCKED_ENVELOPES = ALLOWED_AUTHORIZED_ENVELOPES | frozenset(
+    {"unparsed_or_rejected_envelope"}
+)
 ALLOWED_OPERATIONS = frozenset(
     {
         "erc20_transfer",
@@ -98,6 +126,19 @@ ALLOWED_OPERATIONS = frozenset(
         "proxy_upgrade_to",
         "safe_set_guard",
     }
+)
+
+SELECTOR_ERC20_TRANSFER = bytes.fromhex("a9059cbb")
+SELECTOR_ERC20_MINT = bytes.fromhex("40c10f19")
+SELECTOR_ERC20_BURN = bytes.fromhex("42966c68")
+SELECTOR_PAUSE = bytes.fromhex("8456cb59")
+SELECTOR_UPGRADE_TO = bytes.fromhex("3659cfe6")
+SELECTOR_SET_GUARD = bytes.fromhex("e19a9dd9")
+
+SAFE_DOMAIN_TYPEHASH_STR = b"EIP712Domain(uint256 chainId,address verifyingContract)"
+SAFE_TX_TYPEHASH_STR = (
+    b"SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,"
+    b"uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)"
 )
 
 
@@ -137,18 +178,39 @@ _MLDSA_D = 13
 _MLDSA_TAU = 49
 _MLDSA_C_TILDE_BYTES = 48
 _MLDSA_GAMMA1 = 1 << 19
-_MLDSA_GAMMA2 = (_MLDSA_Q - 1) // 32  # 261888
+_MLDSA_GAMMA2 = (_MLDSA_Q - 1) // 32
 _MLDSA_K = 6
 _MLDSA_L = 5
 _MLDSA_BETA = 196
 _MLDSA_OMEGA = 55
 _MLDSA_ZETA = 1753
-_MLDSA_N_INV = pow(_MLDSA_N, -1, _MLDSA_Q)  # 8347681
-_MLDSA_M_W1 = (_MLDSA_Q - 1) // (2 * _MLDSA_GAMMA2)  # 16
+_MLDSA_N_INV = pow(_MLDSA_N, -1, _MLDSA_Q)
+_MLDSA_M_W1 = (_MLDSA_Q - 1) // (2 * _MLDSA_GAMMA2)
 ML_DSA_65_PK_BYTES = 1952
 ML_DSA_65_SIG_BYTES = 3309
 ML_DSA_65_PK_HEX_LEN = ML_DSA_65_PK_BYTES * 2
 ML_DSA_65_SIG_HEX_LEN = ML_DSA_65_SIG_BYTES * 2
+
+# NIST FIPS 205 SLH-DSA-SHA2-128s exact parameters
+SLH_DSA_128S_ALG = "slh-dsa-sha2-128s"
+SLH_DSA_128S_PK_BYTES = 32
+SLH_DSA_128S_SIG_BYTES = 7_856
+SLH_DSA_128S_PK_HEX_LEN = SLH_DSA_128S_PK_BYTES * 2
+SLH_DSA_128S_SIG_HEX_LEN = SLH_DSA_128S_SIG_BYTES * 2
+_SLH_N = 16
+_SLH_D = 7
+_SLH_H_PRIME = 9
+_SLH_A = 12
+_SLH_K = 14
+_SLH_WOTS_LEN1 = 32
+_SLH_WOTS_LEN2 = 3
+_SLH_WOTS_LEN = 35
+_SLH_H_MSG_BYTES = 30
+_ADRS_WOTS_HASH = 0
+_ADRS_WOTS_PK = 1
+_ADRS_TREE = 2
+_ADRS_FORS_TREE = 3
+_ADRS_FORS_ROOTS = 4
 
 
 def _bitrev8(x: int) -> int:
@@ -157,14 +219,76 @@ def _bitrev8(x: int) -> int:
 
 _MLDSA_ZETAS = tuple(pow(_MLDSA_ZETA, _bitrev8(k), _MLDSA_Q) for k in range(256))
 
-BUNDLE_KEYS = frozenset(
+BUNDLE_KEYS_V2 = frozenset(
+    {
+        "schema",
+        "mldsa65_signer_pubkey_sha256",
+        "slh_dsa_128s_signer_pubkey_sha256",
+        "receipts",
+    }
+)
+RECEIPT_KEYS_V2 = frozenset(
+    {
+        "schema",
+        "stage_notice",
+        "scenario_id",
+        "evaluated_at_unix_secs",
+        "network_id",
+        "chain_id",
+        "asset_id",
+        "policy_id",
+        "verdict",
+        "signing_attempts",
+        "reason_code",
+        "action",
+        "wire_proof",
+        "isolation_and_replay",
+        "quorum",
+        "receipt_integrity_sha256",
+        "receipt_seal",
+        "pq_backup_seal",
+    }
+)
+WIRE_PROOF_KEYS_V2 = frozenset(
+    {
+        "envelope_kind",
+        "safe_tx",
+        "unsigned_eip1559_rlp_hex",
+    }
+)
+SAFE_TX_WIRE_KEYS_V2 = frozenset(
+    {
+        "safe_address_hex",
+        "to_hex",
+        "value_wei_word_hex",
+        "data_hex",
+        "operation_u8",
+        "safe_tx_gas_word_hex",
+        "base_gas_word_hex",
+        "gas_price_word_hex",
+        "gas_token_hex",
+        "refund_receiver_hex",
+        "safe_nonce_word_hex",
+    }
+)
+ISOLATION_KEYS_V2 = frozenset(
+    {
+        "approver_isolation_mode",
+        "durable_replay_store",
+        "authority_epoch",
+        "session_id_hex",
+        "replay_nonce_hex",
+    }
+)
+
+BUNDLE_KEYS_V1 = frozenset(
     {
         "schema",
         "receipt_signer_pubkey_sha256",
         "receipts",
     }
 )
-RECEIPT_KEYS = frozenset(
+RECEIPT_KEYS_V1 = frozenset(
     {
         "schema",
         "stage_notice",
@@ -229,12 +353,122 @@ class _FailClosedArgumentParser(argparse.ArgumentParser):
         raise VerificationError(f"CLI argument error: {message}")
 
 
+# ===========================================================================
+# Pure-Python Ethereum Keccak-256 (Original Keccak 0x01 Padding)
+# ===========================================================================
+
+_KECCAK_RC: tuple[int, ...] = (
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808A,
+    0x8000000080008000,
+    0x000000000000808B,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008A,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000A,
+    0x000000008000808B,
+    0x800000000000008B,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800A,
+    0x800000008000000A,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+)
+
+_KECCAK_ROT: tuple[tuple[int, ...], ...] = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+
+
+def _rotl64(val: int, shift: int) -> int:
+    if shift == 0:
+        return val
+    return ((val << shift) | (val >> (64 - shift))) & 0xFFFFFFFFFFFFFFFF
+
+
+def _keccak_f1600(state: list[int]) -> None:
+    for rc in _KECCAK_RC:
+        c = [
+            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+            for x in range(5)
+        ]
+        d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
+        for y_off in range(0, 25, 5):
+            for x in range(5):
+                state[x + y_off] ^= d[x]
+
+        b = [0] * 25
+        for x in range(5):
+            for y in range(5):
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(
+                    state[x + 5 * y], _KECCAK_ROT[x][y]
+                )
+
+        for y_off in range(0, 25, 5):
+            for x in range(5):
+                state[x + y_off] = b[x + y_off] ^ (
+                    (~b[((x + 1) % 5) + y_off] & 0xFFFFFFFFFFFFFFFF)
+                    & b[((x + 2) % 5) + y_off]
+                )
+        state[0] ^= rc
+
+
+def keccak256(data: bytes) -> bytes:
+    """Computes standard Ethereum 32-byte Keccak-256 (rate=136, pad=0x01..0x80)."""
+    rate = 136
+    state = [0] * 25
+    offset = 0
+    n = len(data)
+    while offset + rate <= n:
+        lanes = struct.unpack_from("<17Q", data, offset)
+        for i in range(17):
+            state[i] ^= lanes[i]
+        _keccak_f1600(state)
+        offset += rate
+
+    tail = bytearray(rate)
+    rem = n - offset
+    if rem:
+        tail[:rem] = data[offset:]
+    tail[rem] ^= 0x01
+    tail[rate - 1] ^= 0x80
+    lanes = struct.unpack("<17Q", tail)
+    for i in range(17):
+        state[i] ^= lanes[i]
+    _keccak_f1600(state)
+    return struct.pack("<4Q", state[0], state[1], state[2], state[3])
+
+
+assert keccak256(b"").hex() == (
+    "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+), "Keccak-256 self-check failed"
+
+
+# ===========================================================================
+# Hardened JSON & Token Validation Helpers
+# ===========================================================================
+
 def _reject_json_constant(token: str) -> NoReturn:
     raise VerificationError(f"non-standard JSON numeric constant forbidden: {token}")
 
 
 def _reject_float(token: str) -> NoReturn:
-    raise VerificationError(f"floating-point or scientific-notation JSON number forbidden: {token}")
+    raise VerificationError(
+        f"floating-point or scientific-notation JSON number forbidden: {token}"
+    )
 
 
 def _parse_bounded_int(token: str) -> int:
@@ -253,7 +487,6 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _precheck_json_depth(raw: str, max_depth: int = MAX_JSON_DEPTH) -> None:
-    """Scans raw JSON brackets before json.loads so deep nesting cannot raise RecursionError."""
     depth = 0
     in_string = False
     escaped = False
@@ -277,7 +510,6 @@ def _precheck_json_depth(raw: str, max_depth: int = MAX_JSON_DEPTH) -> None:
 
 
 def _enforce_max_depth(root: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
-    """Iteratively bounds JSON nesting depth before any deepcopy or traversal."""
     stack: list[tuple[Any, int]] = [(root, 0)]
     while stack:
         current, depth = stack.pop()
@@ -294,7 +526,6 @@ def _enforce_max_depth(root: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
 
 
 def _reject_lone_surrogates(root: Any) -> None:
-    """Rejects lone UTF-16 surrogates (U+D800..U+DFFF) across all JSON keys and strings."""
     stack: list[Any] = [root]
     while stack:
         current = stack.pop()
@@ -312,22 +543,74 @@ def _reject_lone_surrogates(root: Any) -> None:
             stack.extend(current)
 
 
+def _enforce_exact_json_types(root: Any) -> None:
+    """Rejects Python dict/list/str/int subclasses (stateful TOCTOU or __eq__ gadgets)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        t = type(current)
+        if t is dict:
+            for k, v in current.items():
+                if type(k) is not str:
+                    raise VerificationError("JSON object keys must be exact built-in str")
+                stack.append(k)
+                stack.append(v)
+        elif t is list:
+            stack.extend(current)
+        elif t in (str, int, bool) or current is None:
+            continue
+        else:
+            raise VerificationError(
+                f"forbidden non-standard or subclassed Python type in input: {t.__name__}"
+            )
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    """Escapes ANSI terminal sequences, control chars, and Trojan-Source Bidi overrides."""
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or 0x0080 <= cp <= 0x009F
+            or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+            or not ch.isprintable()
+        ):
+            if cp <= 0xFF:
+                out.append(f"\\x{cp:02x}")
+            elif cp <= 0xFFFF:
+                out.append(f"\\u{cp:04x}")
+            else:
+                out.append(f"\\U{cp:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _read_bounded_text(
     path: pathlib.Path, label: str = "input file", *, allow_empty: bool = False
 ) -> str:
     try:
+        dev_stem = path.name.split(".")[0].upper()
+        if dev_stem in _WINDOWS_DEVICE_STEMS:
+            raise VerificationError(f"{label} references reserved device name: {path}")
         if not path.exists():
             raise VerificationError(f"{label} does not exist: {path}")
-        if not path.is_file():
+        if path.is_dir():
             raise VerificationError(f"{label} is not a regular file: {path}")
-        size = path.stat().st_size
-        if size == 0 and not allow_empty:
-            raise VerificationError(f"{label} is empty: {path}")
-        if size > MAX_FILE_BYTES:
-            raise VerificationError(
-                f"{label} exceeds maximum allowed size of {MAX_FILE_BYTES} bytes ({size} bytes)"
-            )
-        raw_bytes = path.read_bytes()
+        with path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise VerificationError(f"{label} is not a regular file: {path}")
+            if st.st_size == 0 and not allow_empty:
+                raise VerificationError(f"{label} is empty: {path}")
+            if st.st_size > MAX_FILE_BYTES:
+                raise VerificationError(
+                    f"{label} exceeds maximum allowed size of {MAX_FILE_BYTES} bytes ({st.st_size} bytes)"
+                )
+            raw_bytes = fh.read(MAX_FILE_BYTES + 1)
         if len(raw_bytes) == 0 and not allow_empty:
             raise VerificationError(f"{label} is empty: {path}")
         if len(raw_bytes) > MAX_FILE_BYTES:
@@ -382,7 +665,6 @@ def _require_uint(value: Any, max_value: int, name: str) -> int:
 
 
 def _clean_token(value: Any, name: str, max_len: int = 256) -> str:
-    """Strictly validates identifier tokens against [A-Za-z0-9._:-] (banning '|', '=', ',', spaces)."""
     if not isinstance(value, str) or not value or len(value) > max_len:
         raise VerificationError(f"invalid or empty string field: {name}")
     if not value.isascii():
@@ -397,13 +679,13 @@ def _clean_token(value: Any, name: str, max_len: int = 256) -> str:
     return value
 
 
-def _validate_stage_notice(value: Any) -> str:
+def _validate_stage_notice(value: Any, expected: str) -> str:
     if not isinstance(value, str):
         raise VerificationError("stage_notice must be a string")
     if not value.isascii() or "\n" in value or "\r" in value or "\x00" in value:
         raise VerificationError("prohibited character in stage_notice")
-    if value != STAGE0_PROTOTYPE_NOTICE_V1:
-        raise VerificationError("stage_notice does not match STAGE0_PROTOTYPE_NOTICE_V1")
+    if value != expected:
+        raise VerificationError("stage_notice does not match expected Stage-0 prototype notice")
     return value
 
 
@@ -433,10 +715,27 @@ def _validate_0x_lower_hex(value: Any, byte_len: int, name: str) -> str:
     return value
 
 
+def _validate_0x_variable_lower_hex(
+    value: Any, min_bytes: int, max_bytes: int, name: str
+) -> bytes:
+    if not isinstance(value, str) or not value.isascii() or not value.startswith("0x"):
+        raise VerificationError(f"malformed 0x-prefixed variable hex field: {name}")
+    body = value[2:]
+    if len(body) % 2 != 0 or any(ch not in HEX_LOWER_CHARS for ch in body):
+        raise VerificationError(f"malformed lowercase even-length hex in {name}")
+    byte_len = len(body) // 2
+    if byte_len < min_bytes or byte_len > max_bytes:
+        raise VerificationError(
+            f"{name} byte length {byte_len} outside [{min_bytes}, {max_bytes}]"
+        )
+    return bytes.fromhex(body)
+
+
 def _validate_u128_decimal_str(value: Any, name: str) -> str:
     if (
-        not isinstance(value, str)
+        type(value) is not str
         or len(value) == 0
+        or len(value) > 39
         or not value.isascii()
         or not all("0" <= ch <= "9" for ch in value)
         or (value != "0" and value.startswith("0"))
@@ -447,11 +746,16 @@ def _validate_u128_decimal_str(value: Any, name: str) -> str:
 
 
 def _validate_approver_ids(approvers: Any, valid_count: int) -> list[str]:
-    if not isinstance(approvers, list):
+    if type(approvers) is not list:
         raise VerificationError("quorum.approved_approver_ids_hex must be a list")
     validated: list[str] = []
     for item in approvers:
-        validated.append(_validate_lower_hex(item, 64, "quorum.approved_approver_ids_hex"))
+        h = _validate_lower_hex(item, 64, "quorum.approved_approver_ids_hex")
+        if h == ZERO_NONCE_HEX:
+            raise VerificationError(
+                "zero SHA-256 approver ID forbidden in quorum.approved_approver_ids_hex"
+            )
+        validated.append(h)
     for idx in range(len(validated) - 1):
         if validated[idx] >= validated[idx + 1]:
             raise VerificationError(
@@ -469,7 +773,6 @@ def _validate_approver_ids(approvers: Any, valid_count: int) -> list[str]:
 # ===========================================================================
 
 def _ntt(w: list[int]) -> list[int]:
-    """FIPS 204 Algorithm 41: Number-Theoretic Transform over Z_q."""
     w_hat = list(w)
     m = 0
     length = 128
@@ -488,7 +791,6 @@ def _ntt(w: list[int]) -> list[int]:
 
 
 def _inv_ntt(w_hat: list[int]) -> list[int]:
-    """FIPS 204 Algorithm 42: Inverse Number-Theoretic Transform over Z_q."""
     w = list(w_hat)
     m = 256
     length = 1
@@ -511,7 +813,6 @@ def _poly_ntt_mul(a_hat: list[int], b_hat: list[int]) -> list[int]:
 
 
 def _simple_bit_unpack_10(buf: bytes) -> list[int]:
-    """Unpacks 320 bytes into 256 10-bit unsigned integers (4 coeffs per 5 bytes)."""
     out: list[int] = []
     for i in range(0, 320, 5):
         b0, b1, b2, b3, b4 = buf[i], buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]
@@ -523,7 +824,6 @@ def _simple_bit_unpack_10(buf: bytes) -> list[int]:
 
 
 def _bit_unpack_z(buf: bytes) -> list[int]:
-    """Unpacks 640 bytes into 256 signed z coefficients (gamma1 = 2^19, 20 bits each)."""
     out: list[int] = []
     for i in range(0, 640, 5):
         b0, b1, b2, b3, b4 = buf[i], buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]
@@ -535,7 +835,6 @@ def _bit_unpack_z(buf: bytes) -> list[int]:
 
 
 def _hint_bit_unpack(y: bytes) -> list[list[int]] | None:
-    """FIPS 204 Algorithm 21: strictly validates hint encoding and padding."""
     if len(y) != _MLDSA_OMEGA + _MLDSA_K:
         return None
     h = [[0] * 256 for _ in range(_MLDSA_K)]
@@ -557,7 +856,6 @@ def _hint_bit_unpack(y: bytes) -> list[list[int]] | None:
 
 
 def _expand_a(rho: bytes) -> list[list[list[int]]]:
-    """FIPS 204 Algorithm 32: Expands 32-byte rho into K x L NTT matrix A_hat."""
     matrix: list[list[list[int]]] = []
     for r in range(_MLDSA_K):
         row: list[list[int]] = []
@@ -581,7 +879,6 @@ def _expand_a(rho: bytes) -> list[list[list[int]]]:
 
 
 def _sample_in_ball(c_tilde: bytes) -> list[int]:
-    """FIPS 204 Algorithm 29: Samples challenge polynomial c with Hamming weight tau."""
     stream = hashlib.shake_256(c_tilde).digest(512)
     sign_bits = int.from_bytes(stream[:8], "little")
     pos = 8
@@ -601,7 +898,6 @@ def _sample_in_ball(c_tilde: bytes) -> list[int]:
 
 
 def _use_hint(h_bit: int, r: int) -> int:
-    """FIPS 204 Algorithms 36 & 40: Decompose and recover high bits using hint bit."""
     r_plus = r % _MLDSA_Q
     two_g2 = 2 * _MLDSA_GAMMA2
     r0 = r_plus % two_g2
@@ -620,7 +916,6 @@ def _use_hint(h_bit: int, r: int) -> int:
 
 
 def _w1_encode(w1: list[list[int]]) -> bytes:
-    """FIPS 204 Algorithm 28: Encodes K=6 w1 polynomials (4 bits per coeff -> 768 bytes)."""
     out = bytearray()
     for poly in w1:
         for i in range(0, 256, 2):
@@ -636,11 +931,25 @@ def ml_dsa_65_verify(pk_bytes: bytes, msg: bytes, sig_bytes: bytes, ctx: bytes =
         return False
 
     rho = pk_bytes[:32]
-    t1 = [_simple_bit_unpack_10(pk_bytes[32 + 320 * i : 32 + 320 * (i + 1)]) for i in range(_MLDSA_K)]
+    if rho == b"\x00" * 32:
+        return False
+    t1 = [
+        _simple_bit_unpack_10(pk_bytes[32 + 320 * i : 32 + 320 * (i + 1)])
+        for i in range(_MLDSA_K)
+    ]
+    if any(all(coeff == 0 for coeff in poly) for poly in t1):
+        return False
 
     c_tilde = sig_bytes[:_MLDSA_C_TILDE_BYTES]
+    if c_tilde == b"\x00" * _MLDSA_C_TILDE_BYTES:
+        return False
     z_offset = _MLDSA_C_TILDE_BYTES
-    z = [_bit_unpack_z(sig_bytes[z_offset + 640 * i : z_offset + 640 * (i + 1)]) for i in range(_MLDSA_L)]
+    z = [
+        _bit_unpack_z(sig_bytes[z_offset + 640 * i : z_offset + 640 * (i + 1)])
+        for i in range(_MLDSA_L)
+    ]
+    if any(all(coeff == 0 for coeff in poly) for poly in z):
+        return False
     h = _hint_bit_unpack(sig_bytes[z_offset + 640 * _MLDSA_L :])
     if h is None:
         return False
@@ -680,17 +989,775 @@ def ml_dsa_65_verify(pk_bytes: bytes, msg: bytes, sig_bytes: bytes, ctx: bytes =
 
 
 # ===========================================================================
-# Stage-0 Counterparty Receipt Integrity & Policy Verification
+# Pure-Python NIST FIPS 205 SLH-DSA-SHA2-128s Verification (Zero Lattice)
 # ===========================================================================
 
+class _SlhAdrsC:
+    """22-byte compressed SHA2 address ADRS^c (NIST FIPS 205 Section 11.2, Eq. 11.1)."""
+
+    __slots__ = ("buf",)
+
+    def __init__(self) -> None:
+        self.buf = bytearray(22)
+
+    def set_layer(self, layer: int) -> None:
+        self.buf[0] = layer & 0xFF
+
+    def set_tree(self, tree: int) -> None:
+        self.buf[1:9] = tree.to_bytes(8, "big")
+
+    def set_type_and_clear(self, adrs_type: int) -> None:
+        self.buf[9] = adrs_type
+        self.buf[10:22] = b"\x00" * 12
+
+    def set_kp(self, kp: int) -> None:
+        self.buf[10:14] = kp.to_bytes(4, "big")
+
+    def kp(self) -> int:
+        return int.from_bytes(self.buf[10:14], "big")
+
+    def set_chain_or_height(self, val: int) -> None:
+        self.buf[14:18] = val.to_bytes(4, "big")
+
+    def set_hash_or_index(self, val: int) -> None:
+        self.buf[18:22] = val.to_bytes(4, "big")
+
+
+def _slh_h_msg(r_rand: bytes, pk_seed: bytes, pk_root: bytes, m_prime: bytes) -> bytes:
+    seed_digest = hashlib.sha256(r_rand + pk_seed + pk_root + m_prime).digest()
+    mgf_seed = r_rand + pk_seed + seed_digest
+    out = hashlib.sha256(mgf_seed + b"\x00\x00\x00\x00").digest()
+    return out[:_SLH_H_MSG_BYTES]
+
+
+def _slh_split_digest(digest: bytes) -> tuple[bytes, int, int]:
+    ka_bytes = 21  # ceil(14 * 12 / 8)
+    tree_bytes = 7  # ceil(54 / 8)
+    md = digest[:ka_bytes]
+    idx_tree = int.from_bytes(digest[ka_bytes : ka_bytes + tree_bytes], "big") & (
+        (1 << 54) - 1
+    )
+    idx_leaf = int.from_bytes(digest[ka_bytes + tree_bytes : 30], "big") & (
+        (1 << _SLH_H_PRIME) - 1
+    )
+    return md, idx_tree, idx_leaf
+
+
+def _slh_base_2b(buf: bytes, b_bits: int, out_len: int) -> list[int]:
+    in_idx = 0
+    bits = 0
+    total = 0
+    mask = (1 << b_bits) - 1
+    out: list[int] = []
+    for _ in range(out_len):
+        while bits < b_bits:
+            total = (total << 8) | buf[in_idx]
+            in_idx += 1
+            bits += 8
+        bits -= b_bits
+        out.append((total >> bits) & mask)
+    return out
+
+
+def _slh_wots_msg(msg: bytes) -> list[int]:
+    digits = _slh_base_2b(msg, 4, _SLH_WOTS_LEN1)
+    csum = sum(15 - d for d in digits) << 4
+    csum_digits = _slh_base_2b(csum.to_bytes(2, "big"), 4, _SLH_WOTS_LEN2)
+    return digits + csum_digits
+
+
+def _slh_fors_pk_from_sig(
+    base_sha: Any, sig_fors: bytes, md: bytes, adrs: _SlhAdrsC
+) -> bytes:
+    indices = _slh_base_2b(md, _SLH_A, _SLH_K)
+    kp = adrs.kp()
+    roots = bytearray()
+    offset = 0
+    for i, idx in enumerate(indices):
+        sk = sig_fors[offset : offset + _SLH_N]
+        offset += _SLH_N
+        adrs.set_type_and_clear(_ADRS_FORS_TREE)
+        adrs.set_kp(kp)
+        adrs.set_chain_or_height(0)
+        tree_idx = i * (1 << _SLH_A) + idx
+        adrs.set_hash_or_index(tree_idx)
+        h = base_sha.copy()
+        h.update(adrs.buf)
+        h.update(sk)
+        node = h.digest()[:_SLH_N]
+        for height in range(1, _SLH_A + 1):
+            auth_node = sig_fors[offset : offset + _SLH_N]
+            offset += _SLH_N
+            adrs.set_chain_or_height(height)
+            parent_idx = tree_idx >> 1
+            adrs.set_hash_or_index(parent_idx)
+            h = base_sha.copy()
+            h.update(adrs.buf)
+            if (tree_idx & 1) == 0:
+                h.update(node)
+                h.update(auth_node)
+            else:
+                h.update(auth_node)
+                h.update(node)
+            node = h.digest()[:_SLH_N]
+            tree_idx = parent_idx
+        roots.extend(node)
+
+    adrs.set_type_and_clear(_ADRS_FORS_ROOTS)
+    adrs.set_kp(kp)
+    h = base_sha.copy()
+    h.update(adrs.buf)
+    h.update(roots)
+    return h.digest()[:_SLH_N]
+
+
+def _slh_xmss_pk_from_sig(
+    base_sha: Any, idx: int, sig_xmss: bytes, msg: bytes, adrs: _SlhAdrsC
+) -> bytes:
+    wots_digits = _slh_wots_msg(msg)
+    tmp = bytearray()
+    for i, start_digit in enumerate(wots_digits):
+        node = sig_xmss[i * _SLH_N : (i + 1) * _SLH_N]
+        steps = 15 - start_digit
+        adrs.set_type_and_clear(_ADRS_WOTS_HASH)
+        adrs.set_kp(idx)
+        adrs.set_chain_or_height(i)
+        for j in range(start_digit, start_digit + steps):
+            adrs.set_hash_or_index(j)
+            h = base_sha.copy()
+            h.update(adrs.buf)
+            h.update(node)
+            node = h.digest()[:_SLH_N]
+        tmp.extend(node)
+
+    adrs.set_type_and_clear(_ADRS_WOTS_PK)
+    adrs.set_kp(idx)
+    h = base_sha.copy()
+    h.update(adrs.buf)
+    h.update(tmp)
+    node = h.digest()[:_SLH_N]
+
+    auth_base = _SLH_WOTS_LEN * _SLH_N
+    adrs.set_type_and_clear(_ADRS_TREE)
+    tree_idx = idx
+    for k_h in range(_SLH_H_PRIME):
+        auth_node = sig_xmss[auth_base + k_h * _SLH_N : auth_base + (k_h + 1) * _SLH_N]
+        adrs.set_chain_or_height(k_h + 1)
+        parent_idx = tree_idx >> 1
+        adrs.set_hash_or_index(parent_idx)
+        h = base_sha.copy()
+        h.update(adrs.buf)
+        if (tree_idx & 1) == 0:
+            h.update(node)
+            h.update(auth_node)
+        else:
+            h.update(auth_node)
+            h.update(node)
+        node = h.digest()[:_SLH_N]
+        tree_idx = parent_idx
+    return node
+
+
+def slh_dsa_sha2_128s_verify(
+    pk_bytes: bytes, msg: bytes, sig_bytes: bytes, ctx: bytes = b""
+) -> bool:
+    """Verifies a pure NIST FIPS 205 SLH-DSA-SHA2-128s signature (Algorithm 24)."""
+    if (
+        len(pk_bytes) != SLH_DSA_128S_PK_BYTES
+        or len(sig_bytes) != SLH_DSA_128S_SIG_BYTES
+        or len(ctx) > 255
+    ):
+        return False
+
+    pk_seed = pk_bytes[:_SLH_N]
+    pk_root = pk_bytes[_SLH_N:]
+    r_rand = sig_bytes[:_SLH_N]
+    if (
+        pk_seed == b"\x00" * _SLH_N
+        or pk_root == b"\x00" * _SLH_N
+        or r_rand == b"\x00" * _SLH_N
+    ):
+        return False
+
+    m_prime = bytes((0, len(ctx))) + ctx + msg
+    digest = _slh_h_msg(r_rand, pk_seed, pk_root, m_prime)
+    md, idx_tree, idx_leaf = _slh_split_digest(digest)
+
+    base_sha = hashlib.sha256(pk_seed + b"\x00" * 48)
+    adrs = _SlhAdrsC()
+    adrs.set_tree(idx_tree)
+    adrs.set_type_and_clear(_ADRS_FORS_TREE)
+    adrs.set_kp(idx_leaf)
+
+    fors_bytes = _SLH_K * (1 + _SLH_A) * _SLH_N
+    node = _slh_fors_pk_from_sig(base_sha, sig_bytes[_SLH_N : _SLH_N + fors_bytes], md, adrs)
+
+    xmss_len = (_SLH_WOTS_LEN + _SLH_H_PRIME) * _SLH_N
+    ht_base = _SLH_N + fors_bytes
+    for layer in range(_SLH_D):
+        adrs.set_layer(layer)
+        adrs.set_tree(idx_tree)
+        off = ht_base + layer * xmss_len
+        node = _slh_xmss_pk_from_sig(
+            base_sha, idx_leaf, sig_bytes[off : off + xmss_len], node, adrs
+        )
+        idx_leaf = idx_tree & ((1 << _SLH_H_PRIME) - 1)
+        idx_tree >>= _SLH_H_PRIME
+
+    return hmac.compare_digest(node, pk_root)
+
+
+# ===========================================================================
+# Raw EVM Calldata, Safe EIP-712 & Canonical EIP-1559 RLP Reconstruction
+# ===========================================================================
+
+def _decode_abi_address(word: bytes, *, allow_zero: bool = False) -> str:
+    if len(word) != 32 or word[:12] != b"\x00" * 12:
+        raise VerificationError("malformed ABI address word padding")
+    addr = word[12:]
+    if not allow_zero and addr == b"\x00" * 20:
+        raise VerificationError("zero ABI target/recipient address forbidden")
+    return "0x" + addr.hex()
+
+
+def _decode_abi_u128(word: bytes) -> int:
+    if len(word) != 32:
+        raise VerificationError("malformed ABI uint256 word length")
+    if word[:16] != b"\x00" * 16:
+        raise VerificationError("uint256 ABI amount exceeds u128 institutional bound")
+    return int.from_bytes(word[16:], "big")
+
+
+def _decode_institutional_calldata(calldata: bytes) -> tuple[str, str | None, str | None]:
+    """Returns (operation, recipient_or_target_hex, amount_base_units_str)."""
+    if len(calldata) < 4 or len(calldata) > MAX_WIRE_HEX_BYTES:
+        raise VerificationError("malformed EVM calldata length")
+    sel = calldata[:4]
+    args = calldata[4:]
+    if sel == SELECTOR_ERC20_TRANSFER:
+        if len(args) != 64:
+            raise VerificationError("ERC-20 transfer ABI args must be 64 bytes")
+        rcpt = _decode_abi_address(args[:32])
+        amt = _decode_abi_u128(args[32:64])
+        return "erc20_transfer", rcpt, str(amt)
+    if sel == SELECTOR_ERC20_MINT:
+        if len(args) != 64:
+            raise VerificationError("ERC-20 mint ABI args must be 64 bytes")
+        rcpt = _decode_abi_address(args[:32])
+        amt = _decode_abi_u128(args[32:64])
+        return "token_mint", rcpt, str(amt)
+    if sel == SELECTOR_ERC20_BURN:
+        if len(args) != 32:
+            raise VerificationError("ERC-20 burn ABI args must be 32 bytes")
+        amt = _decode_abi_u128(args)
+        return "token_burn", None, str(amt)
+    if sel == SELECTOR_PAUSE:
+        if len(args) != 0:
+            raise VerificationError("pause() ABI args must be empty")
+        return "contract_pause", None, None
+    if sel == SELECTOR_UPGRADE_TO:
+        if len(args) != 32:
+            raise VerificationError("upgradeTo ABI args must be 32 bytes")
+        impl = _decode_abi_address(args)
+        return "proxy_upgrade_to", impl, None
+    if sel == SELECTOR_SET_GUARD:
+        if len(args) != 32:
+            raise VerificationError("setGuard ABI args must be 32 bytes")
+        guard = _decode_abi_address(args, allow_zero=True)
+        return "safe_set_guard", guard, None
+    raise VerificationError(f"unsupported EVM function selector: 0x{sel.hex()}")
+
+
+def _compute_safe_tx_hash(
+    chain_id: int,
+    safe_addr: bytes,
+    to_addr: bytes,
+    value_word: bytes,
+    data_bytes: bytes,
+    operation_u8: int,
+    safe_tx_gas_word: bytes,
+    base_gas_word: bytes,
+    gas_price_word: bytes,
+    gas_token: bytes,
+    refund_receiver: bytes,
+    safe_nonce_word: bytes,
+) -> str:
+    domain_typehash = keccak256(SAFE_DOMAIN_TYPEHASH_STR)
+    domain_sep = keccak256(
+        domain_typehash
+        + chain_id.to_bytes(32, "big")
+        + (b"\x00" * 12 + safe_addr)
+    )
+    safe_tx_typehash = keccak256(SAFE_TX_TYPEHASH_STR)
+    data_hash = keccak256(data_bytes)
+    struct_hash = keccak256(
+        safe_tx_typehash
+        + (b"\x00" * 12 + to_addr)
+        + value_word
+        + data_hash
+        + operation_u8.to_bytes(32, "big")
+        + safe_tx_gas_word
+        + base_gas_word
+        + gas_price_word
+        + (b"\x00" * 12 + gas_token)
+        + (b"\x00" * 12 + refund_receiver)
+        + safe_nonce_word
+    )
+    return "0x" + keccak256(b"\x19\x01" + domain_sep + struct_hash).hex()
+
+
+def _decode_rlp_item(buf: bytes) -> tuple[tuple[str, bytes], bytes]:
+    if not buf:
+        raise VerificationError("truncated RLP input")
+    prefix = buf[0]
+    rest = buf[1:]
+    if prefix <= 0x7F:
+        return (("bytes", buf[:1]), rest)
+    if prefix <= 0xB7:
+        ln = prefix - 0x80
+        if len(rest) < ln:
+            raise VerificationError("truncated short RLP byte string")
+        payload = rest[:ln]
+        if ln == 1 and payload[0] < 0x80:
+            raise VerificationError("non-canonical single-byte RLP encoding")
+        return (("bytes", payload), rest[ln:])
+    if prefix <= 0xBF:
+        len_of_len = prefix - 0xB7
+        if len_of_len > 4 or len(rest) < len_of_len or rest[0] == 0:
+            raise VerificationError("non-canonical RLP long-string length")
+        ln = int.from_bytes(rest[:len_of_len], "big")
+        after = rest[len_of_len:]
+        if ln < 56 or len(after) < ln:
+            raise VerificationError("non-canonical or truncated RLP long string")
+        return (("bytes", after[:ln]), after[ln:])
+    if prefix <= 0xF7:
+        ln = prefix - 0xC0
+        if len(rest) < ln:
+            raise VerificationError("truncated short RLP list")
+        return (("list", rest[:ln]), rest[ln:])
+    len_of_len = prefix - 0xF7
+    if len_of_len > 4 or len(rest) < len_of_len or rest[0] == 0:
+        raise VerificationError("non-canonical RLP long-list length")
+    ln = int.from_bytes(rest[:len_of_len], "big")
+    after = rest[len_of_len:]
+    if ln < 56 or len(after) < ln:
+        raise VerificationError("non-canonical or truncated RLP long list")
+    return (("list", after[:ln]), after[ln:])
+
+
+def _rlp_uint(item: tuple[str, bytes], max_bytes: int, label: str) -> int:
+    kind, raw = item
+    if kind != "bytes" or len(raw) > max_bytes or (len(raw) > 0 and raw[0] == 0):
+        raise VerificationError(f"malformed canonical RLP integer: {label}")
+    return int.from_bytes(raw, "big") if raw else 0
+
+
+def _validate_eip2930_access_list(list_bytes: bytes) -> None:
+    cur = list_bytes
+    while cur:
+        entry, cur = _decode_rlp_item(cur)
+        if entry[0] != "list":
+            raise VerificationError("invalid EIP-2930 accessList entry")
+        addr_item, after_addr = _decode_rlp_item(entry[1])
+        keys_item, after_keys = _decode_rlp_item(after_addr)
+        if after_keys or addr_item[0] != "bytes" or len(addr_item[1]) != 20 or keys_item[0] != "list":
+            raise VerificationError("invalid EIP-2930 accessList tuple")
+        kcur = keys_item[1]
+        while kcur:
+            k_item, kcur = _decode_rlp_item(kcur)
+            if k_item[0] != "bytes" or len(k_item[1]) != 32:
+                raise VerificationError("invalid EIP-2930 storage key")
+
+
+def _verify_wire_proof_v2(
+    wire_proof: dict[str, Any],
+    action: dict[str, Any],
+    verdict: str,
+) -> None:
+    """Independently recomputes EVM ABI + Keccak-256 signing digest from wire_proof."""
+    _require_dict_exact_keys(wire_proof, WIRE_PROOF_KEYS_V2, "receipt.wire_proof")
+    w_kind = _clean_token(wire_proof.get("envelope_kind"), "wire_proof.envelope_kind")
+    if w_kind != action["envelope_kind"]:
+        raise VerificationError(
+            "wire_proof.envelope_kind does not match action.envelope_kind"
+        )
+
+    if w_kind == "safe_eip712_tx":
+        if wire_proof.get("unsigned_eip1559_rlp_hex") is not None:
+            raise VerificationError(
+                "safe_eip712_tx wire_proof must have unsigned_eip1559_rlp_hex == null"
+            )
+        safe_tx = _require_dict_exact_keys(
+            wire_proof.get("safe_tx"), SAFE_TX_WIRE_KEYS_V2, "wire_proof.safe_tx"
+        )
+        safe_addr_hex = _validate_0x_lower_hex(
+            safe_tx.get("safe_address_hex"), 20, "wire_proof.safe_tx.safe_address_hex"
+        )
+        to_hex = _validate_0x_lower_hex(
+            safe_tx.get("to_hex"), 20, "wire_proof.safe_tx.to_hex"
+        )
+        val_hex = _validate_0x_lower_hex(
+            safe_tx.get("value_wei_word_hex"), 32, "wire_proof.safe_tx.value_wei_word_hex"
+        )
+        data_bytes = _validate_0x_variable_lower_hex(
+            safe_tx.get("data_hex"), 4, MAX_WIRE_HEX_BYTES, "wire_proof.safe_tx.data_hex"
+        )
+        op_u8 = _require_uint(safe_tx.get("operation_u8"), 1, "wire_proof.safe_tx.operation_u8")
+        stx_gas_hex = _validate_0x_lower_hex(
+            safe_tx.get("safe_tx_gas_word_hex"), 32, "wire_proof.safe_tx.safe_tx_gas_word_hex"
+        )
+        base_gas_hex = _validate_0x_lower_hex(
+            safe_tx.get("base_gas_word_hex"), 32, "wire_proof.safe_tx.base_gas_word_hex"
+        )
+        gas_price_hex = _validate_0x_lower_hex(
+            safe_tx.get("gas_price_word_hex"), 32, "wire_proof.safe_tx.gas_price_word_hex"
+        )
+        gas_tok_hex = _validate_0x_lower_hex(
+            safe_tx.get("gas_token_hex"), 20, "wire_proof.safe_tx.gas_token_hex"
+        )
+        refund_hex = _validate_0x_lower_hex(
+            safe_tx.get("refund_receiver_hex"), 20, "wire_proof.safe_tx.refund_receiver_hex"
+        )
+        snonce_hex = _validate_0x_lower_hex(
+            safe_tx.get("safe_nonce_word_hex"), 32, "wire_proof.safe_tx.safe_nonce_word_hex"
+        )
+
+        if safe_addr_hex == ZERO_ADDRESS_HEX or to_hex == ZERO_ADDRESS_HEX:
+            raise VerificationError("SafeTx zero safe_address or target contract forbidden")
+        if (
+            val_hex != ZERO_DIGEST_HEX
+            or stx_gas_hex != ZERO_DIGEST_HEX
+            or base_gas_hex != ZERO_DIGEST_HEX
+            or gas_price_hex != ZERO_DIGEST_HEX
+            or gas_tok_hex != ZERO_ADDRESS_HEX
+            or refund_hex != ZERO_ADDRESS_HEX
+        ):
+            raise VerificationError(
+                "SafeTx non-zero native value or gas-refund drain parameters forbidden"
+            )
+        if verdict == "authorized" and op_u8 != 0:
+            raise VerificationError("authorized SafeTx wire_proof must have operation_u8 == 0")
+
+        decoded_op, decoded_rcpt, decoded_amt = _decode_institutional_calldata(data_bytes)
+        expected_safe_op = "call" if op_u8 == 0 else "delegate_call"
+        recomputed_digest = _compute_safe_tx_hash(
+            SEPOLIA_CHAIN_ID,
+            bytes.fromhex(safe_addr_hex[2:]),
+            bytes.fromhex(to_hex[2:]),
+            bytes.fromhex(val_hex[2:]),
+            data_bytes,
+            op_u8,
+            bytes.fromhex(stx_gas_hex[2:]),
+            bytes.fromhex(base_gas_hex[2:]),
+            bytes.fromhex(gas_price_hex[2:]),
+            bytes.fromhex(gas_tok_hex[2:]),
+            bytes.fromhex(refund_hex[2:]),
+            bytes.fromhex(snonce_hex[2:]),
+        )
+        if (
+            safe_addr_hex != action["signer_subject_hex"]
+            or to_hex != action["target_contract_hex"]
+            or decoded_op != action["operation"]
+            or expected_safe_op != action["safe_operation"]
+            or decoded_rcpt != action["recipient_or_target_hex"]
+            or decoded_amt != action["amount_base_units"]
+            or not hmac.compare_digest(recomputed_digest, action["signable_digest_hex"])
+        ):
+            raise VerificationError(
+                "wire_proof SafeTx ABI or EIP-712 safeTxHash does not match receipt action"
+            )
+        return
+
+    if w_kind == "unsigned_eip1559_tx":
+        if wire_proof.get("safe_tx") is not None:
+            raise VerificationError("unsigned_eip1559_tx wire_proof must have safe_tx == null")
+        raw_tx = _validate_0x_variable_lower_hex(
+            wire_proof.get("unsigned_eip1559_rlp_hex"),
+            2,
+            MAX_RLP_TX_BYTES,
+            "wire_proof.unsigned_eip1559_rlp_hex",
+        )
+        if raw_tx[0] != 0x02:
+            raise VerificationError("unsigned EIP-1559 tx must begin with type byte 0x02")
+        top, rem = _decode_rlp_item(raw_tx[1:])
+        if rem or top[0] != "list":
+            raise VerificationError("malformed top-level unsigned EIP-1559 RLP list")
+        items: list[tuple[str, bytes]] = []
+        cur = top[1]
+        while cur:
+            it, cur = _decode_rlp_item(cur)
+            items.append(it)
+            if len(items) > 9:
+                raise VerificationError("signed 12-field or oversized EIP-1559 RLP rejected")
+        if len(items) != 9:
+            raise VerificationError("unsigned EIP-1559 RLP must contain exactly 9 fields")
+
+        tx_chain = _rlp_uint(items[0], 8, "chain_id")
+        _ = _rlp_uint(items[1], 8, "nonce")
+        max_prio = _rlp_uint(items[2], 32, "maxPriorityFeePerGas")
+        max_fee = _rlp_uint(items[3], 32, "maxFeePerGas")
+        gas_lim = _rlp_uint(items[4], 8, "gasLimit")
+        if tx_chain != SEPOLIA_CHAIN_ID:
+            raise VerificationError("unsigned EIP-1559 RLP chain_id is not Sepolia")
+        if max_prio > max_fee or gas_lim == 0:
+            raise VerificationError("invalid unsigned EIP-1559 fee ordering or zero gasLimit")
+        if items[5][0] != "bytes" or len(items[5][1]) != 20 or items[5][1] == b"\x00" * 20:
+            raise VerificationError("invalid unsigned EIP-1559 target contract address")
+        to_hex = "0x" + items[5][1].hex()
+        val_wei = _rlp_uint(items[6], 32, "value")
+        if val_wei != 0:
+            raise VerificationError("non-zero ETH value forbidden on institutional token/admin tx")
+        if items[7][0] != "bytes" or items[8][0] != "list":
+            raise VerificationError("malformed EIP-1559 calldata or accessList RLP")
+        _validate_eip2930_access_list(items[8][1])
+
+        decoded_op, decoded_rcpt, decoded_amt = _decode_institutional_calldata(items[7][1])
+        recomputed_digest = "0x" + keccak256(raw_tx).hex()
+        if (
+            action["signer_subject_hex"] == ZERO_ADDRESS_HEX
+            or to_hex != action["target_contract_hex"]
+            or decoded_op != action["operation"]
+            or action["safe_operation"] is not None
+            or decoded_rcpt != action["recipient_or_target_hex"]
+            or decoded_amt != action["amount_base_units"]
+            or not hmac.compare_digest(recomputed_digest, action["signable_digest_hex"])
+        ):
+            raise VerificationError(
+                "wire_proof EIP-1559 RLP or Keccak-256 digest does not match receipt action"
+            )
+        return
+
+    if w_kind == "unparsed_or_rejected_envelope":
+        if verdict == "authorized":
+            raise VerificationError("authorized receipt cannot use unparsed_or_rejected_envelope")
+        if (
+            wire_proof.get("safe_tx") is not None
+            or wire_proof.get("unsigned_eip1559_rlp_hex") is not None
+        ):
+            raise VerificationError("unparsed_or_rejected_envelope must omit wire_proof payloads")
+        if (
+            action["signer_subject_hex"] != ZERO_ADDRESS_HEX
+            or action["target_contract_hex"] != ZERO_ADDRESS_HEX
+            or action["signable_digest_hex"] != ZERO_DIGEST_HEX
+            or action["safe_operation"] is not None
+            or action["recipient_or_target_hex"] is not None
+            or action["amount_base_units"] is not None
+        ):
+            raise VerificationError(
+                "unparsed_or_rejected_envelope must carry zeroed fallback action fields"
+            )
+        return
+
+    raise VerificationError(f"unsupported wire_proof.envelope_kind: {w_kind}")
+
+
+# ===========================================================================
+# Stage-0 Receipt Integrity, Policy & Seen-Sessions Verification
+# ===========================================================================
+
+def compute_receipt_v2_integrity_sha256(receipt: dict[str, Any]) -> str:
+    """Recomputes the length-prefixed canonical SHA-256 commitment over all 41 v2 fields."""
+    _enforce_exact_json_types(receipt)
+    _require_dict_exact_keys(receipt, RECEIPT_KEYS_V2, "receipt")
+    action = _require_dict_exact_keys(receipt.get("action"), ACTION_KEYS, "receipt.action")
+    wire_proof = _require_dict_exact_keys(
+        receipt.get("wire_proof"), WIRE_PROOF_KEYS_V2, "receipt.wire_proof"
+    )
+    iso = _require_dict_exact_keys(
+        receipt.get("isolation_and_replay"), ISOLATION_KEYS_V2, "receipt.isolation_and_replay"
+    )
+    quorum = _require_dict_exact_keys(receipt.get("quorum"), QUORUM_KEYS, "receipt.quorum")
+
+    schema = _clean_token(receipt.get("schema"), "schema")
+    stage_notice = _validate_stage_notice(receipt.get("stage_notice"), STAGE0_PROTOTYPE_NOTICE_V2)
+    scenario_id = _clean_token(receipt.get("scenario_id"), "scenario_id")
+    evaluated_at = _require_uint(
+        receipt.get("evaluated_at_unix_secs"), U64_MAX, "evaluated_at_unix_secs"
+    )
+    network_id = _clean_token(receipt.get("network_id"), "network_id")
+    chain_id = _require_uint(receipt.get("chain_id"), U64_MAX, "chain_id")
+    asset_id = _clean_token(receipt.get("asset_id"), "asset_id")
+    policy_id = _clean_token(receipt.get("policy_id"), "policy_id")
+    verdict = _clean_token(receipt.get("verdict"), "verdict")
+    signing_attempts = _require_uint(receipt.get("signing_attempts"), U8_MAX, "signing_attempts")
+    reason_code = _clean_token(receipt.get("reason_code"), "reason_code")
+
+    a_env = _clean_token(action.get("envelope_kind"), "action.envelope_kind")
+    a_signer = _validate_0x_lower_hex(
+        action.get("signer_subject_hex"), 20, "action.signer_subject_hex"
+    )
+    a_target = _validate_0x_lower_hex(
+        action.get("target_contract_hex"), 20, "action.target_contract_hex"
+    )
+    a_op = _clean_token(action.get("operation"), "action.operation")
+    raw_safe_op = action.get("safe_operation")
+    if raw_safe_op is None:
+        a_safe_op = "none"
+    else:
+        a_safe_op = _clean_token(raw_safe_op, "action.safe_operation")
+        if a_safe_op not in ("call", "delegate_call"):
+            raise VerificationError("action.safe_operation must be 'call', 'delegate_call', or null")
+    a_rcpt = (
+        "none"
+        if action.get("recipient_or_target_hex") is None
+        else _validate_0x_lower_hex(
+            action.get("recipient_or_target_hex"), 20, "action.recipient_or_target_hex"
+        )
+    )
+    a_amt = (
+        "none"
+        if action.get("amount_base_units") is None
+        else _validate_u128_decimal_str(action.get("amount_base_units"), "action.amount_base_units")
+    )
+    a_dig = _validate_0x_lower_hex(
+        action.get("signable_digest_hex"), 32, "action.signable_digest_hex"
+    )
+
+    w_env = _clean_token(wire_proof.get("envelope_kind"), "wire_proof.envelope_kind")
+    safe_tx = wire_proof.get("safe_tx")
+    if safe_tx is not None:
+        _require_dict_exact_keys(safe_tx, SAFE_TX_WIRE_KEYS_V2, "wire_proof.safe_tx")
+        _validate_0x_lower_hex(
+            safe_tx.get("safe_address_hex"), 20, "wire_proof.safe_tx.safe_address_hex"
+        )
+        _validate_0x_lower_hex(safe_tx.get("to_hex"), 20, "wire_proof.safe_tx.to_hex")
+        _validate_0x_lower_hex(
+            safe_tx.get("value_wei_word_hex"), 32, "wire_proof.safe_tx.value_wei_word_hex"
+        )
+        _validate_0x_variable_lower_hex(
+            safe_tx.get("data_hex"), 4, MAX_WIRE_HEX_BYTES, "wire_proof.safe_tx.data_hex"
+        )
+        _require_uint(safe_tx.get("operation_u8"), 1, "wire_proof.safe_tx.operation_u8")
+        _validate_0x_lower_hex(
+            safe_tx.get("safe_tx_gas_word_hex"), 32, "wire_proof.safe_tx.safe_tx_gas_word_hex"
+        )
+        _validate_0x_lower_hex(
+            safe_tx.get("base_gas_word_hex"), 32, "wire_proof.safe_tx.base_gas_word_hex"
+        )
+        _validate_0x_lower_hex(
+            safe_tx.get("gas_price_word_hex"), 32, "wire_proof.safe_tx.gas_price_word_hex"
+        )
+        _validate_0x_lower_hex(
+            safe_tx.get("gas_token_hex"), 20, "wire_proof.safe_tx.gas_token_hex"
+        )
+        _validate_0x_lower_hex(
+            safe_tx.get("refund_receiver_hex"), 20, "wire_proof.safe_tx.refund_receiver_hex"
+        )
+        _validate_0x_lower_hex(
+            safe_tx.get("safe_nonce_word_hex"), 32, "wire_proof.safe_tx.safe_nonce_word_hex"
+        )
+    raw_rlp = wire_proof.get("unsigned_eip1559_rlp_hex")
+    if raw_rlp is None:
+        rlp_str = "none"
+    else:
+        _validate_0x_variable_lower_hex(
+            raw_rlp, 2, MAX_RLP_TX_BYTES, "wire_proof.unsigned_eip1559_rlp_hex"
+        )
+        rlp_str = str(raw_rlp)
+
+    iso_mode = _clean_token(
+        iso.get("approver_isolation_mode"), "isolation_and_replay.approver_isolation_mode"
+    )
+    iso_store = _clean_token(
+        iso.get("durable_replay_store"), "isolation_and_replay.durable_replay_store"
+    )
+    iso_epoch = _require_uint(iso.get("authority_epoch"), U64_MAX, "authority_epoch")
+    iso_sess = _validate_lower_hex(iso.get("session_id_hex"), 32, "session_id_hex")
+    iso_nonce = _validate_lower_hex(iso.get("replay_nonce_hex"), 64, "replay_nonce_hex")
+
+    q_alg = _clean_token(quorum.get("algorithm"), "quorum.algorithm")
+    threshold = _require_uint(
+        quorum.get("threshold_required"), MAX_APPROVERS, "threshold_required"
+    )
+    valid_count = _require_uint(
+        quorum.get("valid_approvals_verified"), MAX_APPROVERS, "valid_approvals_verified"
+    )
+    approvers = _validate_approver_ids(quorum.get("approved_approver_ids_hex"), valid_count)
+
+    fields: list[tuple[str, str]] = [
+        ("schema", schema),
+        ("stage_notice", stage_notice),
+        ("scenario_id", scenario_id),
+        ("evaluated_at_unix_secs", str(evaluated_at)),
+        ("network_id", network_id),
+        ("chain_id", str(chain_id)),
+        ("asset_id", asset_id),
+        ("policy_id", policy_id),
+        ("verdict", verdict),
+        ("signing_attempts", str(signing_attempts)),
+        ("reason_code", reason_code),
+        ("action.envelope_kind", a_env),
+        ("action.signer_subject_hex", a_signer),
+        ("action.target_contract_hex", a_target),
+        ("action.operation", a_op),
+        ("action.safe_operation", a_safe_op),
+        ("action.recipient_or_target_hex", a_rcpt),
+        ("action.amount_base_units", a_amt),
+        ("action.signable_digest_hex", a_dig),
+        ("wire.envelope_kind", w_env),
+        ("wire.safe_address_hex", "none" if safe_tx is None else str(safe_tx["safe_address_hex"])),
+        ("wire.to_hex", "none" if safe_tx is None else str(safe_tx["to_hex"])),
+        (
+            "wire.value_wei_word_hex",
+            "none" if safe_tx is None else str(safe_tx["value_wei_word_hex"]),
+        ),
+        ("wire.data_hex", "none" if safe_tx is None else str(safe_tx["data_hex"])),
+        ("wire.operation_u8", "none" if safe_tx is None else str(safe_tx["operation_u8"])),
+        (
+            "wire.safe_tx_gas_word_hex",
+            "none" if safe_tx is None else str(safe_tx["safe_tx_gas_word_hex"]),
+        ),
+        (
+            "wire.base_gas_word_hex",
+            "none" if safe_tx is None else str(safe_tx["base_gas_word_hex"]),
+        ),
+        (
+            "wire.gas_price_word_hex",
+            "none" if safe_tx is None else str(safe_tx["gas_price_word_hex"]),
+        ),
+        ("wire.gas_token_hex", "none" if safe_tx is None else str(safe_tx["gas_token_hex"])),
+        (
+            "wire.refund_receiver_hex",
+            "none" if safe_tx is None else str(safe_tx["refund_receiver_hex"]),
+        ),
+        (
+            "wire.safe_nonce_word_hex",
+            "none" if safe_tx is None else str(safe_tx["safe_nonce_word_hex"]),
+        ),
+        ("wire.unsigned_eip1559_rlp_hex", rlp_str),
+        ("iso.approver_isolation_mode", iso_mode),
+        ("iso.durable_replay_store", iso_store),
+        ("iso.authority_epoch", str(iso_epoch)),
+        ("iso.session_id_hex", iso_sess),
+        ("iso.replay_nonce_hex", iso_nonce),
+        ("quorum.algorithm", q_alg),
+        ("quorum.threshold_required", str(threshold)),
+        ("quorum.valid_approvals_verified", str(valid_count)),
+        ("quorum.approved_approver_ids_csv", ",".join(approvers)),
+    ]
+
+    hasher = hashlib.sha256()
+    hasher.update(f"{RECEIPT_SCHEMA_V2}\n".encode("utf-8"))
+    for k, v in fields:
+        vb = v.encode("utf-8")
+        hasher.update(f"{k}={len(vb)}:".encode("ascii"))
+        hasher.update(vb)
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
 def compute_receipt_integrity_sha256(receipt: dict[str, Any]) -> str:
-    """Recomputes the exact canonical SHA-256 commitment over Stage-0 receipt fields."""
-    _require_dict_exact_keys(receipt, RECEIPT_KEYS, "receipt")
+    """Computes receipt integrity SHA-256 (supports v2 default and legacy v1 schema)."""
+    _enforce_exact_json_types(receipt)
+    if type(receipt) is dict and receipt.get("schema") == RECEIPT_SCHEMA_V2:
+        return compute_receipt_v2_integrity_sha256(receipt)
+
+    _require_dict_exact_keys(receipt, RECEIPT_KEYS_V1, "receipt")
     action = _require_dict_exact_keys(receipt.get("action"), ACTION_KEYS, "receipt.action")
     quorum = _require_dict_exact_keys(receipt.get("quorum"), QUORUM_KEYS, "receipt.quorum")
 
     schema = _clean_token(receipt.get("schema"), "schema")
-    stage_notice = _validate_stage_notice(receipt.get("stage_notice"))
+    stage_notice = _validate_stage_notice(receipt.get("stage_notice"), STAGE0_PROTOTYPE_NOTICE_V1)
     scenario_id = _clean_token(receipt.get("scenario_id"), "scenario_id")
     evaluated_at = _require_uint(
         receipt.get("evaluated_at_unix_secs"), U64_MAX, "evaluated_at_unix_secs"
@@ -711,31 +1778,25 @@ def compute_receipt_integrity_sha256(receipt: dict[str, Any]) -> str:
         action.get("target_contract_hex"), 20, "action.target_contract_hex"
     )
     operation = _clean_token(action.get("operation"), "action.operation")
-
     raw_safe_op = action.get("safe_operation")
     if raw_safe_op is None:
         safe_op = "none"
     else:
         safe_op = _clean_token(raw_safe_op, "action.safe_operation")
         if safe_op not in ("call", "delegate_call"):
-            raise VerificationError(
-                "action.safe_operation must be 'call', 'delegate_call', or null"
-            )
-
-    raw_recipient = action.get("recipient_or_target_hex")
-    if raw_recipient is None:
-        recipient = "none"
-    else:
-        recipient = _validate_0x_lower_hex(
-            raw_recipient, 20, "action.recipient_or_target_hex"
+            raise VerificationError("action.safe_operation must be 'call', 'delegate_call', or null")
+    recipient = (
+        "none"
+        if action.get("recipient_or_target_hex") is None
+        else _validate_0x_lower_hex(
+            action.get("recipient_or_target_hex"), 20, "action.recipient_or_target_hex"
         )
-
-    raw_amount = action.get("amount_base_units")
-    if raw_amount is None:
-        amount = "none"
-    else:
-        amount = _validate_u128_decimal_str(raw_amount, "action.amount_base_units")
-
+    )
+    amount = (
+        "none"
+        if action.get("amount_base_units") is None
+        else _validate_u128_decimal_str(action.get("amount_base_units"), "action.amount_base_units")
+    )
     digest = _validate_0x_lower_hex(
         action.get("signable_digest_hex"), 32, "action.signable_digest_hex"
     )
@@ -796,6 +1857,10 @@ def _enforce_authorized_action_and_policy(
         raise VerificationError("authorized receipt signer_subject_hex cannot be zero address")
     if target_contract_hex == ZERO_ADDRESS_HEX:
         raise VerificationError("authorized receipt target_contract_hex cannot be zero address")
+    if operation != "safe_set_guard" and target_contract_hex == signer_subject_hex:
+        raise VerificationError(
+            f"authorized {operation} forbids self-targeting signer_subject_hex as target_contract_hex"
+        )
 
     if envelope_kind == "safe_eip712_tx":
         if safe_op != "call":
@@ -808,15 +1873,20 @@ def _enforce_authorized_action_and_policy(
 
     if operation in ("erc20_transfer", "token_mint"):
         if recipient_hex is None or recipient_hex == ZERO_ADDRESS_HEX:
-            raise VerificationError(f"authorized {operation} requires non-zero recipient_or_target_hex")
-        if amount_str is None:
-            raise VerificationError(f"authorized {operation} requires amount_base_units")
-        amt_val = int(amount_str)
-        if amt_val <= 0:
+            raise VerificationError(
+                f"authorized {operation} requires non-zero recipient_or_target_hex"
+            )
+        if recipient_hex == target_contract_hex:
+            raise VerificationError(
+                f"authorized {operation} forbids token contract address as recipient_or_target_hex"
+            )
+        if amount_str is None or int(amount_str) <= 0:
             raise VerificationError(f"authorized {operation} requires positive amount_base_units")
     elif operation == "token_burn":
         if recipient_hex is not None:
-            raise VerificationError("authorized token_burn must have recipient_or_target_hex == null")
+            raise VerificationError(
+                "authorized token_burn must have recipient_or_target_hex == null"
+            )
         if amount_str is None or int(amount_str) <= 0:
             raise VerificationError("authorized token_burn requires positive amount_base_units")
     elif operation == "contract_pause":
@@ -862,27 +1932,32 @@ def _enforce_authorized_action_and_policy(
 
 @dataclasses.dataclass(frozen=True)
 class SeenSessionsStore:
-    """Replay lookup table keeping scenario_id case-sensitive while normalizing 32-byte hex digests."""
+    """Replay lookup table keeping scenario_id case-sensitive while normalizing 16B/32B hex IDs."""
 
     exact_tokens: frozenset[str]
     hex32_digests: frozenset[str]
+    hex16_sessions: frozenset[str] = frozenset()
 
 
-def _parse_seen_entry(raw_item: str) -> tuple[str, str | None]:
+def _parse_seen_entry(raw_item: str) -> tuple[str, str | None, str | None]:
     entry = raw_item.strip()
     if not entry:
         raise VerificationError("empty entry forbidden in seen-sessions JSON array")
     entry = _clean_token(entry, "seen_session_entry")
     if entry.startswith(("0x", "0X")):
         body = entry[2:]
-        if len(body) != 64 or any(ch not in HEX_ANY_CHARS for ch in body):
-            raise VerificationError(
-                f"malformed 0x-prefixed 32-byte hex digest in seen-sessions file: {entry!r}"
-            )
-        return entry, body.lower()
+        if len(body) == 64 and all(ch in HEX_ANY_CHARS for ch in body):
+            return entry, body.lower(), None
+        if len(body) == 32 and all(ch in HEX_ANY_CHARS for ch in body):
+            return entry, None, body.lower()
+        raise VerificationError(
+            f"malformed 0x-prefixed hex entry in seen-sessions file: {entry!r}"
+        )
     if len(entry) == 64 and all(ch in HEX_ANY_CHARS for ch in entry):
-        return entry, entry.lower()
-    return entry, None
+        return entry, entry.lower(), None
+    if len(entry) == 32 and all(ch in HEX_ANY_CHARS for ch in entry):
+        return entry, None, entry.lower()
+    return entry, None, None
 
 
 def _normalize_seen_sessions(
@@ -894,36 +1969,197 @@ def _normalize_seen_sessions(
         return seen_sessions
     exact: set[str] = set()
     hex32: set[str] = set()
+    hex16: set[str] = set()
     for raw_item in seen_sessions:
-        if not isinstance(raw_item, str):
+        if type(raw_item) is not str:
             raise VerificationError("seen_sessions entry must be a string")
-        tok, hex_norm = _parse_seen_entry(raw_item)
+        tok, h32, h16 = _parse_seen_entry(raw_item)
         exact.add(tok)
-        if hex_norm is not None:
-            hex32.add(hex_norm)
-    return SeenSessionsStore(frozenset(exact), frozenset(hex32))
+        if h32 is not None:
+            hex32.add(h32)
+        if h16 is not None:
+            hex16.add(h16)
+    return SeenSessionsStore(frozenset(exact), frozenset(hex32), frozenset(hex16))
+
+
+def _verify_mldsa_seal(
+    seal: dict[str, Any],
+    expected_domain_tag: str,
+    integrity_hex: str,
+    pinned_pubkey_sha256: str | None,
+) -> None:
+    seal_alg = _clean_token(seal.get("algorithm"), "receipt_seal.algorithm")
+    seal_tag = _clean_token(seal.get("domain_tag"), "receipt_seal.domain_tag")
+    if seal_alg != "ml-dsa-65" or seal_tag != expected_domain_tag:
+        raise VerificationError("invalid receipt_seal algorithm or domain_tag")
+
+    seal_pk_sha256 = _validate_lower_hex(
+        seal.get("public_key_sha256"), 64, "receipt_seal.public_key_sha256"
+    )
+    pk_hex = _validate_lower_hex(
+        seal.get("public_key_hex"), ML_DSA_65_PK_HEX_LEN, "receipt_seal.public_key_hex"
+    )
+    sig_hex = _validate_lower_hex(
+        seal.get("signature_hex"), ML_DSA_65_SIG_HEX_LEN, "receipt_seal.signature_hex"
+    )
+
+    pk_bytes = bytes.fromhex(pk_hex)
+    sig_bytes = bytes.fromhex(sig_hex)
+    actual_pk_sha256 = hashlib.sha256(pk_bytes).hexdigest()
+    if not hmac.compare_digest(actual_pk_sha256, seal_pk_sha256):
+        raise VerificationError("ML-DSA-65 public_key_sha256 does not match SHA-256(public_key_hex)")
+    if pinned_pubkey_sha256 is not None and not hmac.compare_digest(
+        actual_pk_sha256, pinned_pubkey_sha256
+    ):
+        raise VerificationError(
+            f"untrusted ML-DSA-65 signer {actual_pk_sha256} does not match pinned key {pinned_pubkey_sha256}"
+        )
+
+    seal_msg = f"{expected_domain_tag}\n{integrity_hex}".encode("ascii")
+    if not ml_dsa_65_verify(pk_bytes, seal_msg, sig_bytes):
+        raise VerificationError("ML-DSA-65 cryptographic signature verification failed")
+
+
+def _verify_slh_backup_seal(
+    seal: dict[str, Any],
+    expected_domain_tag: str,
+    integrity_hex: str,
+    pinned_slh_pubkey_sha256: str | None,
+) -> None:
+    seal_alg = _clean_token(seal.get("algorithm"), "pq_backup_seal.algorithm")
+    seal_tag = _clean_token(seal.get("domain_tag"), "pq_backup_seal.domain_tag")
+    if seal_alg != SLH_DSA_128S_ALG or seal_tag != expected_domain_tag:
+        raise VerificationError("invalid pq_backup_seal algorithm or domain_tag")
+
+    seal_pk_sha256 = _validate_lower_hex(
+        seal.get("public_key_sha256"), 64, "pq_backup_seal.public_key_sha256"
+    )
+    pk_hex = _validate_lower_hex(
+        seal.get("public_key_hex"), SLH_DSA_128S_PK_HEX_LEN, "pq_backup_seal.public_key_hex"
+    )
+    sig_hex = _validate_lower_hex(
+        seal.get("signature_hex"), SLH_DSA_128S_SIG_HEX_LEN, "pq_backup_seal.signature_hex"
+    )
+
+    pk_bytes = bytes.fromhex(pk_hex)
+    sig_bytes = bytes.fromhex(sig_hex)
+    actual_pk_sha256 = hashlib.sha256(pk_bytes).hexdigest()
+    if not hmac.compare_digest(actual_pk_sha256, seal_pk_sha256):
+        raise VerificationError(
+            "SLH-DSA-SHA2-128s public_key_sha256 does not match SHA-256(public_key_hex)"
+        )
+    if pinned_slh_pubkey_sha256 is not None and not hmac.compare_digest(
+        actual_pk_sha256, pinned_slh_pubkey_sha256
+    ):
+        raise VerificationError(
+            f"untrusted SLH-DSA-SHA2-128s backup signer {actual_pk_sha256} does not match pinned key {pinned_slh_pubkey_sha256}"
+        )
+
+    seal_msg = f"{expected_domain_tag}\n{integrity_hex}".encode("ascii")
+    if not slh_dsa_sha2_128s_verify(pk_bytes, seal_msg, sig_bytes):
+        raise VerificationError("SLH-DSA-SHA2-128s backup signature verification failed")
+
+
+def _validate_api_pin(raw_pin: Any, flag_name: str) -> str:
+    if (
+        type(raw_pin) is not str
+        or not raw_pin.isascii()
+        or len(raw_pin) != 64
+        or any(ch not in HEX_ANY_CHARS for ch in raw_pin)
+    ):
+        raise VerificationError(
+            f"invalid {flag_name}: expected 64-character hexadecimal SHA-256 digest"
+        )
+    return raw_pin.lower()
 
 
 def verify_single_receipt(
     receipt: Any,
-    pinned_pubkey_sha256: str | None,
+    pinned_pubkey_sha256: str | None = DEFAULT_STAGE0_MLDSA65_PUBKEY_SHA256,
     *,
+    pinned_slh_pubkey_sha256: str | None = DEFAULT_STAGE0_SLH_PUBKEY_SHA256,
+    allow_custom_signer: bool = False,
     now_unix_secs: int | None = None,
     max_age_secs: int = DEFAULT_MAX_AGE_SECS,
     seen_sessions: SeenSessionsStore | set[str] | frozenset[str] | None = None,
     require_stage0_policy: bool = True,
+    allow_legacy_v1: bool = False,
 ) -> None:
-    """Validates one Stage-0 counterparty receipt dictionary, failing closed."""
+    """Validates one Stage-0 counterparty receipt (v2 default, v1 gated), failing closed."""
+    if type(allow_custom_signer) is not bool:
+        raise VerificationError("allow_custom_signer must be a bool")
+    if type(require_stage0_policy) is not bool:
+        raise VerificationError("require_stage0_policy must be a bool")
+    if type(allow_legacy_v1) is not bool:
+        raise VerificationError("allow_legacy_v1 must be a bool")
+    if type(max_age_secs) is not int or max_age_secs < 1 or max_age_secs > U64_MAX:
+        raise VerificationError("max_age_secs must be an integer in [1, 2^64 - 1]")
+    if now_unix_secs is not None and (
+        type(now_unix_secs) is not int or now_unix_secs < 0 or now_unix_secs > U64_MAX
+    ):
+        raise VerificationError("now_unix_secs must be None or an integer in [0, 2^64 - 1]")
+
+    _enforce_exact_json_types(receipt)
+    if type(receipt) is not dict:
+        raise VerificationError("receipt must be a JSON object")
+    schema = _clean_token(receipt.get("schema"), "schema")
+    if schema == RECEIPT_SCHEMA_V2:
+        is_v2 = True
+    elif schema == RECEIPT_SCHEMA_V1:
+        if not allow_legacy_v1:
+            raise VerificationError(
+                "legacy single-seal v1 receipts are rejected by default in v1.3.0; "
+                "pass --allow-legacy-v1-receipt only when checking archival v1 fixtures"
+            )
+        is_v2 = False
+    else:
+        raise VerificationError(f"unsupported receipt schema: {schema}")
+
+    if allow_custom_signer:
+        if pinned_pubkey_sha256 is not None or pinned_slh_pubkey_sha256 is not None:
+            raise VerificationError(
+                "cannot combine allow_custom_signer=True with non-None key pins"
+            )
+        eff_mldsa_pin: str | None = None
+        eff_slh_pin: str | None = None
+    else:
+        if pinned_pubkey_sha256 is None:
+            raise VerificationError(
+                "pinned_pubkey_sha256 cannot be None unless allow_custom_signer=True"
+            )
+        eff_mldsa_pin = _validate_api_pin(pinned_pubkey_sha256, "pinned_pubkey_sha256")
+        if is_v2:
+            if pinned_slh_pubkey_sha256 is None:
+                raise VerificationError(
+                    "pinned_slh_pubkey_sha256 cannot be None on v2 receipt unless allow_custom_signer=True"
+                )
+            eff_slh_pin = _validate_api_pin(pinned_slh_pubkey_sha256, "pinned_slh_pubkey_sha256")
+        else:
+            eff_slh_pin = None
+
     seen_store = _normalize_seen_sessions(seen_sessions)
-    _require_dict_exact_keys(receipt, RECEIPT_KEYS, "receipt")
+    if is_v2:
+        _require_dict_exact_keys(receipt, RECEIPT_KEYS_V2, "receipt")
+        _validate_stage_notice(receipt.get("stage_notice"), STAGE0_PROTOTYPE_NOTICE_V2)
+        wire_proof = _require_dict_exact_keys(
+            receipt.get("wire_proof"), WIRE_PROOF_KEYS_V2, "receipt.wire_proof"
+        )
+        iso = _require_dict_exact_keys(
+            receipt.get("isolation_and_replay"), ISOLATION_KEYS_V2, "receipt.isolation_and_replay"
+        )
+        backup_seal = _require_dict_exact_keys(
+            receipt.get("pq_backup_seal"), SEAL_KEYS, "receipt.pq_backup_seal"
+        )
+    else:
+        _require_dict_exact_keys(receipt, RECEIPT_KEYS_V1, "receipt")
+        _validate_stage_notice(receipt.get("stage_notice"), STAGE0_PROTOTYPE_NOTICE_V1)
+        wire_proof = None
+        iso = None
+        backup_seal = None
+
     action = _require_dict_exact_keys(receipt.get("action"), ACTION_KEYS, "receipt.action")
     quorum = _require_dict_exact_keys(receipt.get("quorum"), QUORUM_KEYS, "receipt.quorum")
     seal = _require_dict_exact_keys(receipt.get("receipt_seal"), SEAL_KEYS, "receipt.receipt_seal")
-
-    schema = _clean_token(receipt.get("schema"), "schema")
-    if schema != RECEIPT_SCHEMA:
-        raise VerificationError(f"unsupported receipt schema: {schema}")
-    _validate_stage_notice(receipt.get("stage_notice"))
 
     scenario_id = _clean_token(receipt.get("scenario_id"), "scenario_id")
     evaluated_at = _require_uint(
@@ -968,12 +2204,7 @@ def verify_single_receipt(
     approvers = _validate_approver_ids(quorum.get("approved_approver_ids_hex"), valid_count)
 
     envelope_kind = _clean_token(action.get("envelope_kind"), "action.envelope_kind")
-    if envelope_kind not in ALLOWED_ENVELOPE_KINDS:
-        raise VerificationError(f"unsupported action.envelope_kind: {envelope_kind}")
-
     operation = _clean_token(action.get("operation"), "action.operation")
-    if operation not in ALLOWED_OPERATIONS:
-        raise VerificationError(f"unsupported action.operation: {operation}")
 
     raw_safe_op = action.get("safe_operation")
     if raw_safe_op is None:
@@ -1006,7 +2237,33 @@ def verify_single_receipt(
         action.get("signable_digest_hex"), 32, "action.signable_digest_hex"
     )
 
+    session_id_hex: str | None = None
+    replay_nonce_hex: str | None = None
+    if is_v2:
+        assert iso is not None and wire_proof is not None
+        iso_mode = _clean_token(
+            iso.get("approver_isolation_mode"), "isolation_and_replay.approver_isolation_mode"
+        )
+        if iso_mode not in ("subprocess_sealed_store", "in_process_test"):
+            raise VerificationError(f"unsupported approver_isolation_mode: {iso_mode}")
+        if require_stage0_policy and iso_mode != "subprocess_sealed_store":
+            raise VerificationError(
+                "Stage-0 v2 policy requires approver_isolation_mode == 'subprocess_sealed_store'"
+            )
+        iso_store = _clean_token(
+            iso.get("durable_replay_store"), "isolation_and_replay.durable_replay_store"
+        )
+        if iso_store != "redb_acid_v1":
+            raise VerificationError(f"unsupported durable_replay_store: {iso_store}")
+        iso_epoch = _require_uint(iso.get("authority_epoch"), U64_MAX, "authority_epoch")
+        session_id_hex = _validate_lower_hex(iso.get("session_id_hex"), 32, "session_id_hex")
+        replay_nonce_hex = _validate_lower_hex(iso.get("replay_nonce_hex"), 64, "replay_nonce_hex")
+
     if verdict == "blocked_pre_signing":
+        if envelope_kind not in ALLOWED_BLOCKED_ENVELOPES:
+            raise VerificationError(f"unsupported action.envelope_kind: {envelope_kind}")
+        if envelope_kind != "unparsed_or_rejected_envelope" and operation not in ALLOWED_OPERATIONS:
+            raise VerificationError(f"unsupported action.operation: {operation}")
         if attempts != 0:
             raise VerificationError("blocked_pre_signing receipt must have signing_attempts == 0")
         if reason_code == "authorized_quorum_and_policy_verified":
@@ -1017,6 +2274,10 @@ def verify_single_receipt(
                 f"(valid_approvals_verified={valid_count} < threshold_required={threshold})"
             )
     elif verdict == "authorized":
+        if envelope_kind not in ALLOWED_AUTHORIZED_ENVELOPES:
+            raise VerificationError(f"unsupported authorized envelope_kind: {envelope_kind}")
+        if operation not in ALLOWED_OPERATIONS:
+            raise VerificationError(f"unsupported action.operation: {operation}")
         if attempts != 1:
             raise VerificationError("authorized receipt must have signing_attempts == 1")
         if reason_code != "authorized_quorum_and_policy_verified":
@@ -1032,7 +2293,19 @@ def verify_single_receipt(
                 "authorized receipt failed minimum 2-of-3 ML-DSA-65 quorum invariant"
             )
         if digest_hex == ZERO_DIGEST_HEX:
-            raise VerificationError("authorized receipt missing non-zero 32-byte signable_digest_hex")
+            raise VerificationError(
+                "authorized receipt missing non-zero 32-byte signable_digest_hex"
+            )
+        if is_v2:
+            assert iso is not None and session_id_hex is not None and replay_nonce_hex is not None
+            if (
+                iso_epoch == 0
+                or session_id_hex == ZERO_SESSION_HEX
+                or replay_nonce_hex == ZERO_NONCE_HEX
+            ):
+                raise VerificationError(
+                    "authorized v2 receipt cannot carry zero authority_epoch, session_id, or replay_nonce"
+                )
         _enforce_authorized_action_and_policy(
             asset_id=asset_id,
             policy_id=policy_id,
@@ -1048,10 +2321,30 @@ def verify_single_receipt(
     else:
         raise VerificationError(f"unknown verdict: {verdict}")
 
+    if is_v2:
+        assert wire_proof is not None
+        normalized_action = {
+            "envelope_kind": envelope_kind,
+            "signer_subject_hex": signer_subject_hex,
+            "target_contract_hex": target_contract_hex,
+            "operation": operation,
+            "safe_operation": safe_op,
+            "recipient_or_target_hex": recipient_hex,
+            "amount_base_units": amount_str,
+            "signable_digest_hex": digest_hex,
+        }
+        _verify_wire_proof_v2(wire_proof, normalized_action, verdict)
+
     expected_integrity = _validate_lower_hex(
         receipt.get("receipt_integrity_sha256"), 64, "receipt_integrity_sha256"
     )
-    recomputed = compute_receipt_integrity_sha256(receipt)
+    if expected_integrity == ZERO_NONCE_HEX:
+        raise VerificationError("zero receipt_integrity_sha256 digest forbidden")
+    recomputed = (
+        compute_receipt_v2_integrity_sha256(receipt)
+        if is_v2
+        else compute_receipt_integrity_sha256(receipt)
+    )
     if not hmac.compare_digest(expected_integrity, recomputed):
         raise VerificationError(
             f"SHA-256 integrity mismatch for {scenario_id}: "
@@ -1062,107 +2355,169 @@ def verify_single_receipt(
         digest_replayed = (
             digest_hex != ZERO_DIGEST_HEX and digest_hex[2:] in seen_store.hex32_digests
         )
+        nonce_replayed = (
+            replay_nonce_hex is not None
+            and replay_nonce_hex != ZERO_NONCE_HEX
+            and replay_nonce_hex in seen_store.hex32_digests
+        )
+        sess_replayed = (
+            session_id_hex is not None
+            and session_id_hex != ZERO_SESSION_HEX
+            and session_id_hex in seen_store.hex16_sessions
+        )
         if (
             scenario_id in seen_store.exact_tokens
             or expected_integrity in seen_store.hex32_digests
             or digest_replayed
+            or nonce_replayed
+            or sess_replayed
         ):
             raise VerificationError(f"replayed session_id / receipt rejected: {scenario_id}")
 
-    seal_alg = _clean_token(seal.get("algorithm"), "receipt_seal.algorithm")
-    seal_tag = _clean_token(seal.get("domain_tag"), "receipt_seal.domain_tag")
-    if seal_alg != "ml-dsa-65" or seal_tag != SEAL_DOMAIN_TAG:
-        raise VerificationError("invalid receipt_seal algorithm or domain_tag")
-
-    seal_pk_sha256 = _validate_lower_hex(
+    seal_pk_sha = _validate_lower_hex(
         seal.get("public_key_sha256"), 64, "receipt_seal.public_key_sha256"
     )
-    pk_hex = _validate_lower_hex(
-        seal.get("public_key_hex"), ML_DSA_65_PK_HEX_LEN, "receipt_seal.public_key_hex"
-    )
-    sig_hex = _validate_lower_hex(
-        seal.get("signature_hex"), ML_DSA_65_SIG_HEX_LEN, "receipt_seal.signature_hex"
-    )
-
-    pk_bytes = bytes.fromhex(pk_hex)
-    sig_bytes = bytes.fromhex(sig_hex)
-    if len(pk_bytes) != ML_DSA_65_PK_BYTES:
-        raise VerificationError(f"invalid ML-DSA-65 public key byte length: {len(pk_bytes)}")
-    if len(sig_bytes) != ML_DSA_65_SIG_BYTES:
-        raise VerificationError(f"invalid ML-DSA-65 signature byte length: {len(sig_bytes)}")
-
-    actual_pk_sha256 = hashlib.sha256(pk_bytes).hexdigest()
-    if not hmac.compare_digest(actual_pk_sha256, seal_pk_sha256):
-        raise VerificationError("public_key_sha256 does not match SHA-256(public_key_hex)")
-    if pinned_pubkey_sha256 is not None and not hmac.compare_digest(actual_pk_sha256, pinned_pubkey_sha256):
+    if seal_pk_sha == ZERO_NONCE_HEX or seal_pk_sha in approvers:
         raise VerificationError(
-            f"untrusted signer public_key_sha256 {actual_pk_sha256} does not match pinned key {pinned_pubkey_sha256}"
+            "key-role separation violation: receipt_seal signer key cannot be zero or appear in approver quorum"
         )
-
-    seal_msg = f"{SEAL_DOMAIN_TAG}\n{expected_integrity}".encode("ascii")
-    if not ml_dsa_65_verify(pk_bytes, seal_msg, sig_bytes):
-        raise VerificationError("ML-DSA-65 cryptographic signature verification failed")
+    if is_v2:
+        assert backup_seal is not None
+        b_pk_sha = _validate_lower_hex(
+            backup_seal.get("public_key_sha256"), 64, "pq_backup_seal.public_key_sha256"
+        )
+        if (
+            b_pk_sha == ZERO_NONCE_HEX
+            or b_pk_sha in approvers
+            or hmac.compare_digest(b_pk_sha, seal_pk_sha)
+        ):
+            raise VerificationError(
+                "key-role separation violation: pq_backup_seal signer key cannot collide with primary signer or approver quorum"
+            )
+        _verify_mldsa_seal(seal, MLDSA_DOMAIN_TAG_V2, expected_integrity, eff_mldsa_pin)
+        _verify_slh_backup_seal(
+            backup_seal, SLH_DOMAIN_TAG_V2, expected_integrity, eff_slh_pin
+        )
+    else:
+        _verify_mldsa_seal(seal, SEAL_DOMAIN_TAG_V1, expected_integrity, eff_mldsa_pin)
 
 
 def run_tamper_self_test(
     receipt: dict[str, Any],
-    pin: str | None,
+    mldsa_pin: str | None,
     *,
+    slh_pin: str | None = None,
+    allow_custom_signer: bool = False,
     now_unix_secs: int | None,
     max_age_secs: int,
     require_stage0_policy: bool,
+    allow_legacy_v1: bool = False,
 ) -> None:
-    """Mutates evaluated_at_unix_secs and signature LSB on a verified receipt and asserts rejection."""
+    """Mutates timestamp, wire calldata, ML-DSA-65 sig, and SLH-DSA-128s sig and asserts rejection."""
     tampered_ts = copy.deepcopy(receipt)
     tampered_ts["evaluated_at_unix_secs"] = receipt["evaluated_at_unix_secs"] + 1
     try:
         verify_single_receipt(
             tampered_ts,
-            pin,
+            mldsa_pin,
+            pinned_slh_pubkey_sha256=slh_pin,
+            allow_custom_signer=allow_custom_signer,
             now_unix_secs=now_unix_secs,
             max_age_secs=max_age_secs,
             require_stage0_policy=require_stage0_policy,
+            allow_legacy_v1=allow_legacy_v1,
         )
     except VerificationError:
         pass
     else:
-        raise VerificationError("self-test failed: mutated timestamp receipt was unexpectedly accepted")
+        raise VerificationError("self-test failed: mutated timestamp receipt was accepted")
 
     tampered_sig = copy.deepcopy(receipt)
     sig_hex = tampered_sig["receipt_seal"]["signature_hex"]
-    flipped_nibble = f"{int(sig_hex[-1], 16) ^ 1:x}"
-    tampered_sig["receipt_seal"]["signature_hex"] = sig_hex[:-1] + flipped_nibble
+    tampered_sig["receipt_seal"]["signature_hex"] = (
+        sig_hex[:-1] + f"{int(sig_hex[-1], 16) ^ 1:x}"
+    )
     try:
         verify_single_receipt(
             tampered_sig,
-            pin,
+            mldsa_pin,
+            pinned_slh_pubkey_sha256=slh_pin,
+            allow_custom_signer=allow_custom_signer,
             now_unix_secs=now_unix_secs,
             max_age_secs=max_age_secs,
             require_stage0_policy=require_stage0_policy,
+            allow_legacy_v1=allow_legacy_v1,
         )
     except VerificationError:
-        return
-    raise VerificationError("self-test failed: 1-bit flipped signature was unexpectedly accepted")
+        pass
+    else:
+        raise VerificationError("self-test failed: 1-bit flipped ML-DSA-65 signature was accepted")
 
-
-def _resolve_cli_signer_pin(raw_pin: str | None, allow_custom_signer: bool) -> str | None:
-    if allow_custom_signer and raw_pin is not None:
+    if receipt.get("schema") == RECEIPT_SCHEMA_V2:
+        tampered_slh = copy.deepcopy(receipt)
+        slh_hex = tampered_slh["pq_backup_seal"]["signature_hex"]
+        tampered_slh["pq_backup_seal"]["signature_hex"] = (
+            slh_hex[:-1] + f"{int(slh_hex[-1], 16) ^ 1:x}"
+        )
+        try:
+            verify_single_receipt(
+                tampered_slh,
+                mldsa_pin,
+                pinned_slh_pubkey_sha256=slh_pin,
+                allow_custom_signer=allow_custom_signer,
+                now_unix_secs=now_unix_secs,
+                max_age_secs=max_age_secs,
+                require_stage0_policy=require_stage0_policy,
+                allow_legacy_v1=allow_legacy_v1,
+            )
+        except VerificationError:
+            return
         raise VerificationError(
-            "cannot combine --allow-custom-signer with --pin-pubkey-sha256"
+            "self-test failed: 1-bit flipped SLH-DSA-SHA2-128s backup signature was accepted"
+        )
+
+
+def _resolve_cli_pins(
+    raw_mldsa_pin: str | None,
+    raw_slh_pin: str | None,
+    allow_custom_signer: bool,
+    *,
+    is_legacy_v1_target: bool = False,
+) -> tuple[str | None, str | None]:
+    if allow_custom_signer and (raw_mldsa_pin is not None or raw_slh_pin is not None):
+        raise VerificationError(
+            "cannot combine --allow-custom-signer with --pin-pubkey-sha256 or --pin-slh-pubkey-sha256"
         )
     if allow_custom_signer:
-        return None
-    effective = DEFAULT_STAGE0_SIGNER_PUBKEY_SHA256 if raw_pin is None else raw_pin
+        return None, None
+
+    default_mldsa = (
+        LEGACY_V1_STAGE0_MLDSA65_PUBKEY_SHA256
+        if is_legacy_v1_target
+        else DEFAULT_STAGE0_MLDSA65_PUBKEY_SHA256
+    )
+    eff_mldsa = default_mldsa if raw_mldsa_pin is None else raw_mldsa_pin
     if (
-        not isinstance(effective, str)
-        or not effective.isascii()
-        or len(effective) != 64
-        or any(ch not in HEX_ANY_CHARS for ch in effective)
+        not isinstance(eff_mldsa, str)
+        or not eff_mldsa.isascii()
+        or len(eff_mldsa) != 64
+        or any(ch not in HEX_ANY_CHARS for ch in eff_mldsa)
     ):
         raise VerificationError(
             "invalid --pin-pubkey-sha256: expected 64-character hexadecimal SHA-256 digest"
         )
-    return effective.lower()
+
+    eff_slh = DEFAULT_STAGE0_SLH_PUBKEY_SHA256 if raw_slh_pin is None else raw_slh_pin
+    if (
+        not isinstance(eff_slh, str)
+        or not eff_slh.isascii()
+        or len(eff_slh) != 64
+        or any(ch not in HEX_ANY_CHARS for ch in eff_slh)
+    ):
+        raise VerificationError(
+            "invalid --pin-slh-pubkey-sha256: expected 64-character hexadecimal SHA-256 digest"
+        )
+    return eff_mldsa.lower(), (None if is_legacy_v1_target else eff_slh.lower())
 
 
 def _parse_cli_uint(raw_val: str | None, name: str, minimum: int = 0) -> int | None:
@@ -1170,6 +2525,8 @@ def _parse_cli_uint(raw_val: str | None, name: str, minimum: int = 0) -> int | N
         return None
     if not raw_val.isascii() or not raw_val.isdigit():
         raise VerificationError(f"invalid {name}: expected non-negative ASCII integer")
+    if len(raw_val) > MAX_INT_DIGITS:
+        raise VerificationError(f"out-of-range {name}: exceeds max digits ({MAX_INT_DIGITS})")
     val = int(raw_val)
     if val < minimum or val > U64_MAX:
         raise VerificationError(f"out-of-range {name}: {val}")
@@ -1178,23 +2535,26 @@ def _parse_cli_uint(raw_val: str | None, name: str, minimum: int = 0) -> int | N
 
 def _load_seen_sessions(path: pathlib.Path | None) -> SeenSessionsStore:
     if path is None:
-        return SeenSessionsStore(frozenset(), frozenset())
+        return SeenSessionsStore(frozenset(), frozenset(), frozenset())
     raw = _read_bounded_text(path, "seen-sessions file", allow_empty=True)
     stripped = raw.strip()
     if not stripped:
-        return SeenSessionsStore(frozenset(), frozenset())
+        return SeenSessionsStore(frozenset(), frozenset(), frozenset())
     exact: set[str] = set()
     hex32: set[str] = set()
+    hex16: set[str] = set()
     if stripped[0] == "[":
         parsed = _parse_hardened_json(stripped, str(path))
         if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
             raise VerificationError("seen-sessions JSON file must be an array of strings")
         for item in parsed:
-            tok, hex_norm = _parse_seen_entry(item)
+            tok, h32, h16 = _parse_seen_entry(item)
             exact.add(tok)
-            if hex_norm is not None:
-                hex32.add(hex_norm)
-        return SeenSessionsStore(frozenset(exact), frozenset(hex32))
+            if h32 is not None:
+                hex32.add(h32)
+            if h16 is not None:
+                hex16.add(h16)
+        return SeenSessionsStore(frozenset(exact), frozenset(hex32), frozenset(hex16))
     if stripped[0] in ("{", '"'):
         raise VerificationError(
             "seen-sessions JSON file must be a JSON array of strings, not an object or scalar"
@@ -1203,18 +2563,20 @@ def _load_seen_sessions(path: pathlib.Path | None) -> SeenSessionsStore:
         item = line.strip()
         if not item or item.startswith("#"):
             continue
-        tok, hex_norm = _parse_seen_entry(item)
+        tok, h32, h16 = _parse_seen_entry(item)
         exact.add(tok)
-        if hex_norm is not None:
-            hex32.add(hex_norm)
-    return SeenSessionsStore(frozenset(exact), frozenset(hex32))
+        if h32 is not None:
+            hex32.add(h32)
+        if h16 is not None:
+            hex16.add(h16)
+    return SeenSessionsStore(frozenset(exact), frozenset(hex32), frozenset(hex16))
 
 
 def main() -> int:
     parser = _FailClosedArgumentParser(
         description=(
             f"Verify Decern Stage-0 Sepolia receipt or bundle (v{VERIFIER_VERSION}, "
-            "pinned NIST FIPS 204 ML-DSA-65)."
+            "raw EVM wire proof + dual-PQ ML-DSA-65 & SLH-DSA-SHA2-128s)."
         )
     )
     parser.add_argument("path", type=pathlib.Path, help="Path to Stage-0 receipt or bundle JSON")
@@ -1222,8 +2584,16 @@ def main() -> int:
         "--pin-pubkey-sha256",
         default=None,
         help=(
-            "Expected 64-char SHA-256 hex of the Stage-0 ML-DSA-65 receipt signer key "
-            f"(defaults to {DEFAULT_STAGE0_SIGNER_PUBKEY_SHA256})"
+            "Expected 64-char SHA-256 hex of the primary ML-DSA-65 signer key "
+            f"(defaults to {DEFAULT_STAGE0_MLDSA65_PUBKEY_SHA256})"
+        ),
+    )
+    parser.add_argument(
+        "--pin-slh-pubkey-sha256",
+        default=None,
+        help=(
+            "Expected 64-char SHA-256 hex of the backup SLH-DSA-SHA2-128s signer key "
+            f"(defaults to {DEFAULT_STAGE0_SLH_PUBKEY_SHA256})"
         ),
     )
     parser.add_argument(
@@ -1234,7 +2604,12 @@ def main() -> int:
     parser.add_argument(
         "--allow-custom-policy",
         action="store_true",
-        help="Explicitly allow non-Stage-0 policy_id values (for external test harnesses only)",
+        help="Explicitly allow non-Stage-0 policy_id or in_process_test isolation (external harnesses only)",
+    )
+    parser.add_argument(
+        "--allow-legacy-v1-receipt",
+        action="store_true",
+        help="Explicitly allow legacy single-seal v1 receipts without SLH-DSA backup or wire proof",
     )
     parser.add_argument(
         "--now-unix-secs",
@@ -1250,17 +2625,16 @@ def main() -> int:
         "--seen-sessions-file",
         type=pathlib.Path,
         default=None,
-        help="Optional file listing previously consumed scenario_ids / integrity hashes to reject replays",
+        help="Optional file listing previously consumed scenario_ids / session_ids / digests to reject replays",
     )
     parser.add_argument(
         "--self-test-tamper",
         action="store_true",
-        help="Also verify that mutated timestamp and 1-bit flipped signature copies fail closed",
+        help="Also verify that mutated timestamp and 1-bit flipped ML-DSA-65 / SLH-DSA-128s signatures fail closed",
     )
 
     try:
         args = parser.parse_args()
-        cli_pin = _resolve_cli_signer_pin(args.pin_pubkey_sha256, args.allow_custom_signer)
         require_stage0_policy = not args.allow_custom_policy
         now_unix_secs = _parse_cli_uint(args.now_unix_secs, "--now-unix-secs")
         if args.max_age_secs is not None and now_unix_secs is None:
@@ -1273,50 +2647,103 @@ def main() -> int:
             else _parse_cli_uint(args.max_age_secs, "--max-age-secs", minimum=1)
         )
         assert max_age_secs is not None
+        # Validate CLI pin flags up front even if file does not exist or fails parsing
+        _ = _resolve_cli_pins(
+            args.pin_pubkey_sha256,
+            args.pin_slh_pubkey_sha256,
+            args.allow_custom_signer,
+            is_legacy_v1_target=False,
+        )
         seen_sessions = _load_seen_sessions(args.seen_sessions_file)
 
         raw = _read_bounded_text(args.path, "receipt JSON")
         doc = _parse_hardened_json(raw, str(args.path))
-
         if not isinstance(doc, dict):
             raise VerificationError("JSON root must be an object")
 
-        if "receipts" in doc or doc.get("schema") == BUNDLE_SCHEMA:
-            _require_dict_exact_keys(doc, BUNDLE_KEYS, "bundle")
-            bundle_schema = _clean_token(doc.get("schema"), "bundle.schema")
-            if bundle_schema != BUNDLE_SCHEMA:
-                raise VerificationError(f"unsupported bundle schema: {bundle_schema}")
-            bundle_signer_pin = _validate_lower_hex(
-                doc.get("receipt_signer_pubkey_sha256"),
-                64,
-                "receipt_signer_pubkey_sha256",
+        doc_schema = doc.get("schema")
+        is_legacy_target = doc_schema in (RECEIPT_SCHEMA_V1, BUNDLE_SCHEMA_V1)
+        if is_legacy_target and not args.allow_legacy_v1_receipt:
+            raise VerificationError(
+                "legacy single-seal v1 receipts/bundles are rejected by default in v1.3.0; "
+                "pass --allow-legacy-v1-receipt only when checking archival v1 fixtures"
             )
-            if cli_pin is not None and not hmac.compare_digest(bundle_signer_pin, cli_pin):
-                raise VerificationError(
-                    f"bundle receipt_signer_pubkey_sha256 {bundle_signer_pin} does not match pinned key {cli_pin}"
+        if is_legacy_target and args.pin_slh_pubkey_sha256 is not None:
+            raise VerificationError(
+                "cannot pass --pin-slh-pubkey-sha256 on legacy v1 receipt/bundle without pq_backup_seal"
+            )
+
+        mldsa_pin, slh_pin = _resolve_cli_pins(
+            args.pin_pubkey_sha256,
+            args.pin_slh_pubkey_sha256,
+            args.allow_custom_signer,
+            is_legacy_v1_target=is_legacy_target,
+        )
+
+        if "receipts" in doc or doc_schema in (BUNDLE_SCHEMA_V2, BUNDLE_SCHEMA_V1):
+            if doc_schema == BUNDLE_SCHEMA_V2:
+                _require_dict_exact_keys(doc, BUNDLE_KEYS_V2, "bundle")
+                b_mldsa = _validate_lower_hex(
+                    doc.get("mldsa65_signer_pubkey_sha256"), 64, "mldsa65_signer_pubkey_sha256"
                 )
+                b_slh = _validate_lower_hex(
+                    doc.get("slh_dsa_128s_signer_pubkey_sha256"),
+                    64,
+                    "slh_dsa_128s_signer_pubkey_sha256",
+                )
+                if mldsa_pin is not None and not hmac.compare_digest(b_mldsa, mldsa_pin):
+                    raise VerificationError(
+                        f"bundle mldsa65_signer_pubkey_sha256 {b_mldsa} does not match pinned key {mldsa_pin}"
+                    )
+                if slh_pin is not None and not hmac.compare_digest(b_slh, slh_pin):
+                    raise VerificationError(
+                        f"bundle slh_dsa_128s_signer_pubkey_sha256 {b_slh} does not match pinned key {slh_pin}"
+                    )
+            elif doc_schema == BUNDLE_SCHEMA_V1:
+                _require_dict_exact_keys(doc, BUNDLE_KEYS_V1, "bundle")
+                b_mldsa = _validate_lower_hex(
+                    doc.get("receipt_signer_pubkey_sha256"), 64, "receipt_signer_pubkey_sha256"
+                )
+                b_slh = None
+                if mldsa_pin is not None and not hmac.compare_digest(b_mldsa, mldsa_pin):
+                    raise VerificationError(
+                        f"bundle receipt_signer_pubkey_sha256 {b_mldsa} does not match pinned key {mldsa_pin}"
+                    )
+            else:
+                raise VerificationError(f"unsupported bundle schema: {doc_schema!r}")
+
             receipts = doc.get("receipts")
             if not isinstance(receipts, list) or not receipts:
                 raise VerificationError("empty receipts array in Stage-0 bundle")
 
             bundle_scenarios: set[str] = set()
             bundle_integrities: set[str] = set()
-            bundle_digests: set[str] = set()
+            bundle_authorized_digests: set[str] = set()
+            bundle_authorized_nonces: set[str] = set()
+            bundle_authorized_sessions: set[str] = set()
+            expected_item_schema = (
+                RECEIPT_SCHEMA_V2 if doc_schema == BUNDLE_SCHEMA_V2 else RECEIPT_SCHEMA_V1
+            )
+            allow_v1_in_bundle = doc_schema == BUNDLE_SCHEMA_V1
             for item in receipts:
-                if not isinstance(item, dict):
+                if type(item) is not dict:
                     raise VerificationError("bundle receipt element must be a JSON object")
+                if item.get("schema") != expected_item_schema:
+                    raise VerificationError(
+                        f"heterogeneous or downgraded receipt schema {item.get('schema')!r} "
+                        f"forbidden inside {doc_schema}"
+                    )
                 verify_single_receipt(
                     item,
-                    bundle_signer_pin,
+                    b_mldsa,
+                    pinned_slh_pubkey_sha256=b_slh,
+                    allow_custom_signer=False,
                     now_unix_secs=now_unix_secs,
                     max_age_secs=max_age_secs,
                     seen_sessions=seen_sessions,
                     require_stage0_policy=require_stage0_policy,
+                    allow_legacy_v1=allow_v1_in_bundle,
                 )
-                if not hmac.compare_digest(item["receipt_seal"]["public_key_sha256"], bundle_signer_pin):
-                    raise VerificationError(
-                        "receipt public_key_sha256 does not match bundle signer fingerprint"
-                    )
                 sid = item["scenario_id"]
                 if sid in bundle_scenarios:
                     raise VerificationError(f"replayed duplicate scenario_id in bundle: {sid}")
@@ -1327,28 +2754,52 @@ def main() -> int:
                         f"replayed duplicate receipt_integrity_sha256 in bundle: {r_int}"
                     )
                 bundle_integrities.add(r_int)
-                s_digest = item["action"]["signable_digest_hex"]
-                if s_digest != ZERO_DIGEST_HEX:
-                    if s_digest in bundle_digests:
+                if item["verdict"] == "authorized" or doc_schema == BUNDLE_SCHEMA_V1:
+                    s_digest = item["action"]["signable_digest_hex"]
+                    if s_digest != ZERO_DIGEST_HEX:
+                        if s_digest in bundle_authorized_digests:
+                            raise VerificationError(
+                                f"replayed duplicate authorized signable_digest_hex in bundle: {s_digest}"
+                            )
+                        bundle_authorized_digests.add(s_digest)
+                if item["verdict"] == "authorized" and doc_schema == BUNDLE_SCHEMA_V2:
+                    r_nonce = item["isolation_and_replay"]["replay_nonce_hex"]
+                    if r_nonce in bundle_authorized_nonces:
                         raise VerificationError(
-                            f"replayed duplicate signable_digest_hex in bundle: {s_digest}"
+                            f"replayed duplicate authorized replay_nonce_hex in bundle: {r_nonce}"
                         )
-                    bundle_digests.add(s_digest)
+                    bundle_authorized_nonces.add(r_nonce)
+                    r_sess = item["isolation_and_replay"]["session_id_hex"]
+                    if r_sess in bundle_authorized_sessions:
+                        raise VerificationError(
+                            f"replayed duplicate authorized session_id_hex in bundle: {r_sess}"
+                        )
+                    bundle_authorized_sessions.add(r_sess)
 
             if args.self_test_tamper:
                 run_tamper_self_test(
                     receipts[-1],
-                    bundle_signer_pin,
+                    b_mldsa,
+                    slh_pin=b_slh,
+                    allow_custom_signer=False,
                     now_unix_secs=now_unix_secs,
                     max_age_secs=max_age_secs,
                     require_stage0_policy=require_stage0_policy,
+                    allow_legacy_v1=allow_v1_in_bundle,
                 )
-            if cli_pin is not None:
-                seal_status = f"pinned ML-DSA-65 cryptographic seal valid, pin={cli_pin}"
+
+            if mldsa_pin is not None:
+                if doc_schema == BUNDLE_SCHEMA_V2:
+                    seal_status = (
+                        f"pinned dual-PQ ML-DSA-65 + SLH-DSA-SHA2-128s seals + EVM wire proofs valid, "
+                        f"mldsa_pin={mldsa_pin}, slh_pin={slh_pin}"
+                    )
+                else:
+                    seal_status = f"pinned legacy-v1 ML-DSA-65 seal valid, pin={mldsa_pin}"
             else:
                 seal_status = (
-                    "custom-signer ML-DSA-65 cryptographic seal valid "
-                    f"(key pinning disabled), signer_pubkey_sha256={bundle_signer_pin}"
+                    f"custom-signer cryptographic seals valid (key pinning disabled), "
+                    f"mldsa_pubkey_sha256={b_mldsa}"
                 )
             if args.allow_custom_policy:
                 seal_status += ", custom-policy"
@@ -1358,29 +2809,41 @@ def main() -> int:
             )
             return 0
 
-        if doc.get("schema") == RECEIPT_SCHEMA:
+        if doc_schema in (RECEIPT_SCHEMA_V2, RECEIPT_SCHEMA_V1):
             verify_single_receipt(
                 doc,
-                cli_pin,
+                mldsa_pin,
+                pinned_slh_pubkey_sha256=slh_pin,
+                allow_custom_signer=args.allow_custom_signer,
                 now_unix_secs=now_unix_secs,
                 max_age_secs=max_age_secs,
                 seen_sessions=seen_sessions,
                 require_stage0_policy=require_stage0_policy,
+                allow_legacy_v1=args.allow_legacy_v1_receipt,
             )
             if args.self_test_tamper:
                 run_tamper_self_test(
                     doc,
-                    cli_pin,
+                    mldsa_pin,
+                    slh_pin=slh_pin,
+                    allow_custom_signer=args.allow_custom_signer,
                     now_unix_secs=now_unix_secs,
                     max_age_secs=max_age_secs,
                     require_stage0_policy=require_stage0_policy,
+                    allow_legacy_v1=args.allow_legacy_v1_receipt,
                 )
-            if cli_pin is not None:
-                sig_status = f"pinned NIST FIPS 204 ML-DSA-65 signature valid, pin={cli_pin}"
+            if mldsa_pin is not None:
+                if doc_schema == RECEIPT_SCHEMA_V2:
+                    sig_status = (
+                        f"pinned dual-PQ ML-DSA-65 + SLH-DSA-SHA2-128s + Keccak-256 wire proof valid, "
+                        f"mldsa_pin={mldsa_pin}, slh_pin={slh_pin}"
+                    )
+                else:
+                    sig_status = f"pinned legacy-v1 ML-DSA-65 signature valid, pin={mldsa_pin}"
             else:
                 actual_signer = doc["receipt_seal"]["public_key_sha256"]
                 sig_status = (
-                    "custom-signer NIST FIPS 204 ML-DSA-65 signature valid "
+                    "custom-signer cryptographic signature valid "
                     f"(key pinning disabled), signer_pubkey_sha256={actual_signer}"
                 )
             if args.allow_custom_policy:
@@ -1393,10 +2856,13 @@ def main() -> int:
 
         raise VerificationError("JSON root is neither a Stage-0 receipt nor a Stage-0 bundle")
     except VerificationError as exc:
-        print(f"VERIFY_FAILED: {exc}", file=sys.stderr)
+        print(f"VERIFY_FAILED: {_sanitize_terminal_text(str(exc))}", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001
-        print(f"VERIFY_FAILED: unexpected internal error: {exc}", file=sys.stderr)
+        print(
+            f"VERIFY_FAILED: unexpected internal error: {_sanitize_terminal_text(str(exc))}",
+            file=sys.stderr,
+        )
         return 1
 
 

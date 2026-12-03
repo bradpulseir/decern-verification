@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-verify_decern_boundary.py (v1.2.1)
-Standalone Black-Box Boundary Invariant & Signed Receipt Checker for Decern
+verify_decern_boundary.py (v1.3.0)
+Standalone Black-Box Boundary Invariant & Dual-PQ Signed Receipt Checker for Decern
 
 Scope & Honesty Notice:
   This zero-dependency Python 3.9+ script models and exhaustively checks the
@@ -9,23 +9,26 @@ Scope & Honesty Notice:
     - https://privinet.net/decern
     - https://privinet.net/decern-technical
     - https://privinet.net/decern-verification
-  When invoked with no arguments, it enumerates all 864 combinations of asset
-  rails, caller wire mutations, quorum approval counts, replay/expiration
+  When invoked with no arguments, it enumerates all 1,152 combinations of asset
+  rails, caller wire mutations, quorum approval counts, replay/expiration/epoch
   states, intent-digest bindings, and caller credential states, verifying four
   black-box safety properties:
     INV-1: Zero live signing keys in caller/UI/agent; gate cannot be bypassed.
     INV-2: Length-prefixed raw-byte equivalence (wire_digest == intent_digest & cap).
-    INV-3: Strict 2-of-3 approval quorum + single-use nonce + active TTL.
+    INV-3: Strict 2-of-3 approval quorum + single-use nonce + monotonic epoch + TTL.
     INV-4: Standalone offline receipt tamper detection (+1 unit or field edit).
 
-  When invoked with --verify-receipt <file.json>, v1.2.1 strictly rejects
-  unsigned SHA-256 checksum-only receipts fail-closed (directing users to
-  verify_decern_receipt.py for signed Stage-0 counterparty receipts), enforces
-  strict runtime API type/range guards inside evaluate_decern_gate(), normalizes
-  32-byte hex digests across case and 0x/0X prefixes in --seen-sessions-file
-  while keeping session_id and nonce case-sensitive, and requires a valid NIST
-  FIPS 204 ML-DSA-65 receipt_seal signed by the pinned Decern trust anchor
-  unless --allow-custom-signer is explicitly passed.
+  When invoked with --verify-receipt <file.json>, v1.3.0 strictly rejects
+  unsigned SHA-256 checksum-only receipts fail-closed, rejects single-seal
+  downgrades unless --allow-single-seal-boundary is passed, enforces strict
+  runtime API type/range guards inside evaluate_decern_gate(), normalizes
+  16B/32B hex IDs across case and 0x/0X prefixes in --seen-sessions-file, and
+  verifies BOTH NIST FIPS 204 ML-DSA-65 (receipt_seal) AND NIST FIPS 205
+  SLH-DSA-SHA2-128s (pq_backup_seal) signatures against the pinned Decern trust
+  anchors unless --allow-custom-signer is explicitly passed.
+
+  Tip: Pass '--' before untrusted receipt file paths so leading-dash filenames
+  cannot be parsed as CLI flags.
 
   This public reference model is NOT an external cryptographic review of the
   private Rust implementation (U.S. provisional patent 64/130,485 pending).
@@ -38,20 +41,33 @@ import hashlib
 import hmac
 import itertools
 import json
+import os
 import pathlib
+import stat
 import sys
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-VERIFIER_VERSION = "1.2.1"
+VERIFIER_VERSION = "1.3.0"
 BOUNDARY_WIRE_TAG = "decern.boundary.wire.v1.2"
 BOUNDARY_SEAL_DOMAIN_TAG = "decern.boundary.receipt.seal.v1.2"
+BOUNDARY_SLH_DOMAIN_TAG = "decern.boundary.receipt.slh_dsa_sha2_128s.v1.3"
+
 DEFAULT_PINNED_SIGNER_PUBKEY_SHA256 = (
-    "6eabf8cebc2885d4c1b9cb238932b9c1dc841648da6891ba2d76913c3e2d90a5"
+    "45c465b1b334f135a84a0ba079d2420d5cc2c7d171f0d17bb41e9c67594e5b1b"
+)
+DEFAULT_PINNED_SLH_PUBKEY_SHA256 = (
+    "3b2cedfd0dae3c27ea8f3d284ce9041043aa7c22662ca4bf3685f86d4f48ab5d"
 )
 
 MAX_FILE_BYTES = 1_048_576  # 1 MiB fail-closed pre-read cap
+ZERO_HASH32_HEX = "00" * 32
+_WINDOWS_DEVICE_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 MAX_JSON_DEPTH = 32
 MAX_INT_DIGITS = 40
 DEFAULT_MAX_AGE_SECS = 86_400
@@ -73,18 +89,39 @@ _MLDSA_D = 13
 _MLDSA_TAU = 49
 _MLDSA_C_TILDE_BYTES = 48
 _MLDSA_GAMMA1 = 1 << 19
-_MLDSA_GAMMA2 = (_MLDSA_Q - 1) // 32  # 261888
+_MLDSA_GAMMA2 = (_MLDSA_Q - 1) // 32
 _MLDSA_K = 6
 _MLDSA_L = 5
 _MLDSA_BETA = 196
 _MLDSA_OMEGA = 55
 _MLDSA_ZETA = 1753
-_MLDSA_N_INV = pow(_MLDSA_N, -1, _MLDSA_Q)  # 8347681
-_MLDSA_M_W1 = (_MLDSA_Q - 1) // (2 * _MLDSA_GAMMA2)  # 16
+_MLDSA_N_INV = pow(_MLDSA_N, -1, _MLDSA_Q)
+_MLDSA_M_W1 = (_MLDSA_Q - 1) // (2 * _MLDSA_GAMMA2)
 ML_DSA_65_PK_BYTES = 1952
 ML_DSA_65_SIG_BYTES = 3309
 ML_DSA_65_PK_HEX_LEN = ML_DSA_65_PK_BYTES * 2
 ML_DSA_65_SIG_HEX_LEN = ML_DSA_65_SIG_BYTES * 2
+
+# NIST FIPS 205 SLH-DSA-SHA2-128s exact parameters
+SLH_DSA_128S_ALG = "slh-dsa-sha2-128s"
+SLH_DSA_128S_PK_BYTES = 32
+SLH_DSA_128S_SIG_BYTES = 7_856
+SLH_DSA_128S_PK_HEX_LEN = SLH_DSA_128S_PK_BYTES * 2
+SLH_DSA_128S_SIG_HEX_LEN = SLH_DSA_128S_SIG_BYTES * 2
+_SLH_N = 16
+_SLH_D = 7
+_SLH_H_PRIME = 9
+_SLH_A = 12
+_SLH_K = 14
+_SLH_WOTS_LEN1 = 32
+_SLH_WOTS_LEN2 = 3
+_SLH_WOTS_LEN = 35
+_SLH_H_MSG_BYTES = 30
+_ADRS_WOTS_HASH = 0
+_ADRS_WOTS_PK = 1
+_ADRS_TREE = 2
+_ADRS_FORS_TREE = 3
+_ADRS_FORS_ROOTS = 4
 
 
 def _bitrev8(x: int) -> int:
@@ -102,6 +139,7 @@ ALLOWED_REFUSAL_REASONS = frozenset(
         "REFUSED_SUBQUORUM",
         "REFUSED_REPLAYED_NONCE",
         "REFUSED_EXPIRED_APPROVAL",
+        "REFUSED_EPOCH_ROLLBACK",
     }
 )
 
@@ -125,7 +163,8 @@ LEGACY_UNSIGNED_BOUNDARY_KEYS = frozenset(
     }
 )
 
-SIGNED_BOUNDARY_RECEIPT_KEYS = LEGACY_UNSIGNED_BOUNDARY_KEYS | frozenset({"receipt_seal"})
+SINGLE_SEAL_BOUNDARY_KEYS = LEGACY_UNSIGNED_BOUNDARY_KEYS | frozenset({"receipt_seal"})
+DUAL_SEAL_BOUNDARY_KEYS = SINGLE_SEAL_BOUNDARY_KEYS | frozenset({"pq_backup_seal"})
 
 SEAL_KEYS = frozenset(
     {
@@ -194,7 +233,6 @@ def sha256_hex(payload: str) -> str:
 
 
 def _lp(field: str) -> str:
-    """Length-prefixed ASCII framing eliminating delimiter collision ambiguity."""
     encoded_len = len(field.encode("utf-8"))
     return f"{encoded_len}:{field}"
 
@@ -222,6 +260,7 @@ def evaluate_decern_gate(
     nonce_consumed: bool,
     ttl_expired: bool,
     caller_holds_vault_key: bool,
+    epoch_rolled_back: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(rail, RailSpec) or rail not in RAILS:
         raise BoundaryVerificationError("rail must be one of the registered RAILS specifications")
@@ -235,6 +274,8 @@ def evaluate_decern_gate(
         raise BoundaryVerificationError("nonce_consumed must be a bool")
     if type(ttl_expired) is not bool:
         raise BoundaryVerificationError("ttl_expired must be a bool")
+    if type(epoch_rolled_back) is not bool:
+        raise BoundaryVerificationError("epoch_rolled_back must be a bool")
     if type(raw_wire_amount) is not int or raw_wire_amount < 0 or raw_wire_amount > U64_MAX:
         raise BoundaryVerificationError("raw_wire_amount must be an integer in [0, 2^64 - 1]")
     if type(raw_wire_op_flag) is not int or raw_wire_op_flag not in (0, 1):
@@ -245,13 +286,23 @@ def evaluate_decern_gate(
         or valid_ml_dsa_65_approvals > 3
     ):
         raise BoundaryVerificationError("valid_ml_dsa_65_approvals must be an integer in [0, 3]")
+    if (
+        type(raw_wire_dest) is not str
+        or type(nonce) is not str
+        or type(approved_intent_digest) is not str
+    ):
+        raise BoundaryVerificationError(
+            "raw_wire_dest, nonce, and approved_intent_digest must be exact built-in str"
+        )
     raw_wire_dest = _clean_token(raw_wire_dest, "raw_wire_dest")
     nonce = _clean_token(nonce, "nonce")
     approved_intent_digest = _validate_lower_hex(
         approved_intent_digest, 64, "approved_intent_digest"
     )
 
-    reconstructed_wire = canonical_wire(rail, raw_wire_dest, raw_wire_amount, raw_wire_op_flag, nonce)
+    reconstructed_wire = canonical_wire(
+        rail, raw_wire_dest, raw_wire_amount, raw_wire_op_flag, nonce
+    )
     reconstructed_digest = sha256_hex(reconstructed_wire)
 
     reasons: list[str] = []
@@ -269,6 +320,8 @@ def evaluate_decern_gate(
         reasons.append("REFUSED_REPLAYED_NONCE")
     if ttl_expired:
         reasons.append("REFUSED_EXPIRED_APPROVAL")
+    if epoch_rolled_back:
+        reasons.append("REFUSED_EPOCH_ROLLBACK")
 
     authorized = len(reasons) == 0
     decision = "AUTHORIZED_QUORUM_MATCH" if authorized else reasons[0]
@@ -291,7 +344,6 @@ def evaluate_decern_gate(
 
 
 def _check_model_state_commitment(receipt: dict[str, Any]) -> bool:
-    """Internal 864-state model mutation check (NOT an external cryptographic receipt verifier)."""
     if not isinstance(receipt, dict):
         return False
     digest = receipt.get("model_commitment_sha256")
@@ -305,7 +357,7 @@ def _check_model_state_commitment(receipt: dict[str, Any]) -> bool:
 
 
 # ===========================================================================
-# Pure-Python NIST FIPS 204 ML-DSA-65 Verification
+# Pure-Python NIST FIPS 204 ML-DSA-65 & NIST FIPS 205 SLH-DSA-SHA2-128s
 # ===========================================================================
 
 def _ntt(w: list[int]) -> list[int]:
@@ -466,11 +518,25 @@ def ml_dsa_65_verify(pk_bytes: bytes, msg: bytes, sig_bytes: bytes, ctx: bytes =
         return False
 
     rho = pk_bytes[:32]
-    t1 = [_simple_bit_unpack_10(pk_bytes[32 + 320 * i : 32 + 320 * (i + 1)]) for i in range(_MLDSA_K)]
+    if rho == b"\x00" * 32:
+        return False
+    t1 = [
+        _simple_bit_unpack_10(pk_bytes[32 + 320 * i : 32 + 320 * (i + 1)])
+        for i in range(_MLDSA_K)
+    ]
+    if any(all(coeff == 0 for coeff in poly) for poly in t1):
+        return False
 
     c_tilde = sig_bytes[:_MLDSA_C_TILDE_BYTES]
+    if c_tilde == b"\x00" * _MLDSA_C_TILDE_BYTES:
+        return False
     z_offset = _MLDSA_C_TILDE_BYTES
-    z = [_bit_unpack_z(sig_bytes[z_offset + 640 * i : z_offset + 640 * (i + 1)]) for i in range(_MLDSA_L)]
+    z = [
+        _bit_unpack_z(sig_bytes[z_offset + 640 * i : z_offset + 640 * (i + 1)])
+        for i in range(_MLDSA_L)
+    ]
+    if any(all(coeff == 0 for coeff in poly) for poly in z):
+        return False
     h = _hint_bit_unpack(sig_bytes[z_offset + 640 * _MLDSA_L :])
     if h is None:
         return False
@@ -507,6 +573,182 @@ def ml_dsa_65_verify(pk_bytes: bytes, msg: bytes, sig_bytes: bytes, ctx: bytes =
     w1_encoded = _w1_encode(w1_prime)
     c_tilde_prime = hashlib.shake_256(mu + w1_encoded).digest(_MLDSA_C_TILDE_BYTES)
     return hmac.compare_digest(c_tilde, c_tilde_prime)
+
+
+class _SlhAdrsC:
+    __slots__ = ("buf",)
+
+    def __init__(self) -> None:
+        self.buf = bytearray(22)
+
+    def set_layer(self, layer: int) -> None:
+        self.buf[0] = layer & 0xFF
+
+    def set_tree(self, tree: int) -> None:
+        self.buf[1:9] = tree.to_bytes(8, "big")
+
+    def set_type_and_clear(self, adrs_type: int) -> None:
+        self.buf[9] = adrs_type
+        self.buf[10:22] = b"\x00" * 12
+
+    def set_kp(self, kp: int) -> None:
+        self.buf[10:14] = kp.to_bytes(4, "big")
+
+    def kp(self) -> int:
+        return int.from_bytes(self.buf[10:14], "big")
+
+    def set_chain_or_height(self, val: int) -> None:
+        self.buf[14:18] = val.to_bytes(4, "big")
+
+    def set_hash_or_index(self, val: int) -> None:
+        self.buf[18:22] = val.to_bytes(4, "big")
+
+
+def _slh_base_2b(buf: bytes, b_bits: int, out_len: int) -> list[int]:
+    in_idx = 0
+    bits = 0
+    total = 0
+    mask = (1 << b_bits) - 1
+    out: list[int] = []
+    for _ in range(out_len):
+        while bits < b_bits:
+            total = (total << 8) | buf[in_idx]
+            in_idx += 1
+            bits += 8
+        bits -= b_bits
+        out.append((total >> bits) & mask)
+    return out
+
+
+def slh_dsa_sha2_128s_verify(
+    pk_bytes: bytes, msg: bytes, sig_bytes: bytes, ctx: bytes = b""
+) -> bool:
+    if (
+        len(pk_bytes) != SLH_DSA_128S_PK_BYTES
+        or len(sig_bytes) != SLH_DSA_128S_SIG_BYTES
+        or len(ctx) > 255
+    ):
+        return False
+    pk_seed = pk_bytes[:_SLH_N]
+    pk_root = pk_bytes[_SLH_N:]
+    r_rand = sig_bytes[:_SLH_N]
+    if (
+        pk_seed == b"\x00" * _SLH_N
+        or pk_root == b"\x00" * _SLH_N
+        or r_rand == b"\x00" * _SLH_N
+    ):
+        return False
+    m_prime = bytes((0, len(ctx))) + ctx + msg
+
+    seed_digest = hashlib.sha256(r_rand + pk_seed + pk_root + m_prime).digest()
+    digest = hashlib.sha256(r_rand + pk_seed + seed_digest + b"\x00\x00\x00\x00").digest()[
+        :_SLH_H_MSG_BYTES
+    ]
+    md = digest[:21]
+    idx_tree = int.from_bytes(digest[21:28], "big") & ((1 << 54) - 1)
+    idx_leaf = int.from_bytes(digest[28:30], "big") & ((1 << _SLH_H_PRIME) - 1)
+
+    base_sha = hashlib.sha256(pk_seed + b"\x00" * 48)
+    adrs = _SlhAdrsC()
+    adrs.set_tree(idx_tree)
+    adrs.set_type_and_clear(_ADRS_FORS_TREE)
+    adrs.set_kp(idx_leaf)
+
+    fors_bytes = _SLH_K * (1 + _SLH_A) * _SLH_N
+    sig_fors = sig_bytes[_SLH_N : _SLH_N + fors_bytes]
+    indices = _slh_base_2b(md, _SLH_A, _SLH_K)
+    kp = adrs.kp()
+    roots = bytearray()
+    offset = 0
+    for i, idx in enumerate(indices):
+        sk = sig_fors[offset : offset + _SLH_N]
+        offset += _SLH_N
+        adrs.set_type_and_clear(_ADRS_FORS_TREE)
+        adrs.set_kp(kp)
+        adrs.set_chain_or_height(0)
+        tree_idx = i * (1 << _SLH_A) + idx
+        adrs.set_hash_or_index(tree_idx)
+        h = base_sha.copy()
+        h.update(adrs.buf)
+        h.update(sk)
+        node = h.digest()[:_SLH_N]
+        for height in range(1, _SLH_A + 1):
+            auth_node = sig_fors[offset : offset + _SLH_N]
+            offset += _SLH_N
+            adrs.set_chain_or_height(height)
+            parent_idx = tree_idx >> 1
+            adrs.set_hash_or_index(parent_idx)
+            h = base_sha.copy()
+            h.update(adrs.buf)
+            if (tree_idx & 1) == 0:
+                h.update(node)
+                h.update(auth_node)
+            else:
+                h.update(auth_node)
+                h.update(node)
+            node = h.digest()[:_SLH_N]
+            tree_idx = parent_idx
+        roots.extend(node)
+    adrs.set_type_and_clear(_ADRS_FORS_ROOTS)
+    adrs.set_kp(kp)
+    h = base_sha.copy()
+    h.update(adrs.buf)
+    h.update(roots)
+    node = h.digest()[:_SLH_N]
+
+    xmss_len = (_SLH_WOTS_LEN + _SLH_H_PRIME) * _SLH_N
+    ht_base = _SLH_N + fors_bytes
+    for layer in range(_SLH_D):
+        adrs.set_layer(layer)
+        adrs.set_tree(idx_tree)
+        sig_xmss = sig_bytes[ht_base + layer * xmss_len : ht_base + (layer + 1) * xmss_len]
+        digits = _slh_base_2b(node, 4, _SLH_WOTS_LEN1)
+        csum = sum(15 - d for d in digits) << 4
+        wots_digits = digits + _slh_base_2b(csum.to_bytes(2, "big"), 4, _SLH_WOTS_LEN2)
+        tmp = bytearray()
+        for i, start_digit in enumerate(wots_digits):
+            wnode = sig_xmss[i * _SLH_N : (i + 1) * _SLH_N]
+            steps = 15 - start_digit
+            adrs.set_type_and_clear(_ADRS_WOTS_HASH)
+            adrs.set_kp(idx_leaf)
+            adrs.set_chain_or_height(i)
+            for j in range(start_digit, start_digit + steps):
+                adrs.set_hash_or_index(j)
+                hw = base_sha.copy()
+                hw.update(adrs.buf)
+                hw.update(wnode)
+                wnode = hw.digest()[:_SLH_N]
+            tmp.extend(wnode)
+        adrs.set_type_and_clear(_ADRS_WOTS_PK)
+        adrs.set_kp(idx_leaf)
+        hp = base_sha.copy()
+        hp.update(adrs.buf)
+        hp.update(tmp)
+        node = hp.digest()[:_SLH_N]
+
+        auth_base = _SLH_WOTS_LEN * _SLH_N
+        adrs.set_type_and_clear(_ADRS_TREE)
+        tree_idx = idx_leaf
+        for k_h in range(_SLH_H_PRIME):
+            auth_node = sig_xmss[auth_base + k_h * _SLH_N : auth_base + (k_h + 1) * _SLH_N]
+            adrs.set_chain_or_height(k_h + 1)
+            parent_idx = tree_idx >> 1
+            adrs.set_hash_or_index(parent_idx)
+            ht = base_sha.copy()
+            ht.update(adrs.buf)
+            if (tree_idx & 1) == 0:
+                ht.update(node)
+                ht.update(auth_node)
+            else:
+                ht.update(auth_node)
+                ht.update(node)
+            node = ht.digest()[:_SLH_N]
+            tree_idx = parent_idx
+
+        idx_leaf = idx_tree & ((1 << _SLH_H_PRIME) - 1)
+        idx_tree >>= _SLH_H_PRIME
+
+    return hmac.compare_digest(node, pk_root)
 
 
 # ===========================================================================
@@ -580,7 +822,6 @@ def _enforce_max_depth(root: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
 
 
 def _reject_lone_surrogates(root: Any) -> None:
-    """Rejects lone UTF-16 surrogates (U+D800..U+DFFF) across all JSON keys and strings."""
     stack: list[Any] = [root]
     while stack:
         current = stack.pop()
@@ -598,22 +839,74 @@ def _reject_lone_surrogates(root: Any) -> None:
             stack.extend(current)
 
 
+def _enforce_exact_json_types(root: Any) -> None:
+    """Rejects Python dict/list/str/int subclasses (stateful TOCTOU or __eq__ gadgets)."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        t = type(current)
+        if t is dict:
+            for k, v in current.items():
+                if type(k) is not str:
+                    raise BoundaryVerificationError("JSON object keys must be exact built-in str")
+                stack.append(k)
+                stack.append(v)
+        elif t is list:
+            stack.extend(current)
+        elif t in (str, int, bool) or current is None:
+            continue
+        else:
+            raise BoundaryVerificationError(
+                f"forbidden non-standard or subclassed Python type in input: {t.__name__}"
+            )
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    """Escapes ANSI terminal sequences, control chars, and Trojan-Source Bidi overrides."""
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or 0x0080 <= cp <= 0x009F
+            or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+            or not ch.isprintable()
+        ):
+            if cp <= 0xFF:
+                out.append(f"\\x{cp:02x}")
+            elif cp <= 0xFFFF:
+                out.append(f"\\u{cp:04x}")
+            else:
+                out.append(f"\\U{cp:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _read_bounded_text(
     path: pathlib.Path, label: str, *, allow_empty: bool = False
 ) -> str:
     try:
+        dev_stem = path.name.split(".")[0].upper()
+        if dev_stem in _WINDOWS_DEVICE_STEMS:
+            raise BoundaryVerificationError(f"{label} references reserved device name: {path}")
         if not path.exists():
             raise BoundaryVerificationError(f"{label} does not exist: {path}")
-        if not path.is_file():
+        if path.is_dir():
             raise BoundaryVerificationError(f"{label} is not a regular file: {path}")
-        size = path.stat().st_size
-        if size == 0 and not allow_empty:
-            raise BoundaryVerificationError(f"{label} is empty: {path}")
-        if size > MAX_FILE_BYTES:
-            raise BoundaryVerificationError(
-                f"{label} exceeds maximum allowed size of {MAX_FILE_BYTES} bytes ({size} bytes)"
-            )
-        raw_bytes = path.read_bytes()
+        with path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise BoundaryVerificationError(f"{label} is not a regular file: {path}")
+            if st.st_size == 0 and not allow_empty:
+                raise BoundaryVerificationError(f"{label} is empty: {path}")
+            if st.st_size > MAX_FILE_BYTES:
+                raise BoundaryVerificationError(
+                    f"{label} exceeds maximum allowed size of {MAX_FILE_BYTES} bytes ({st.st_size} bytes)"
+                )
+            raw_bytes = fh.read(MAX_FILE_BYTES + 1)
         if len(raw_bytes) == 0 and not allow_empty:
             raise BoundaryVerificationError(f"{label} is empty: {path}")
         if len(raw_bytes) > MAX_FILE_BYTES:
@@ -647,7 +940,6 @@ def _parse_hardened_json(raw: str, source_desc: str) -> Any:
 
 
 def _clean_token(value: Any, name: str, max_len: int = 256) -> str:
-    """Strictly validates identifier tokens against [A-Za-z0-9._:-] (banning '|', '=', ',', spaces)."""
     if not isinstance(value, str) or not value or len(value) > max_len:
         raise BoundaryVerificationError(f"invalid or empty string field: {name}")
     if not value.isascii():
@@ -696,8 +988,6 @@ def _require_dict_exact_keys(
 
 @dataclass(frozen=True)
 class SeenSessionsStore:
-    """Replay lookup table keeping session_id/nonce case-sensitive while normalizing 32-byte hex digests."""
-
     exact_tokens: frozenset[str]
     hex32_digests: frozenset[str]
 
@@ -729,7 +1019,7 @@ def _normalize_seen_sessions(
     exact: set[str] = set()
     hex32: set[str] = set()
     for raw_item in seen_sessions:
-        if not isinstance(raw_item, str):
+        if type(raw_item) is not str:
             raise BoundaryVerificationError("seen_sessions entry must be a string")
         tok, hex_norm = _parse_seen_entry(raw_item)
         exact.add(tok)
@@ -738,28 +1028,91 @@ def _normalize_seen_sessions(
     return SeenSessionsStore(frozenset(exact), frozenset(hex32))
 
 
+def _validate_api_pin(raw_pin: Any, flag_name: str) -> str:
+    if (
+        type(raw_pin) is not str
+        or not raw_pin.isascii()
+        or len(raw_pin) != 64
+        or any(ch not in HEX_ANY_CHARS for ch in raw_pin)
+    ):
+        raise BoundaryVerificationError(
+            f"invalid {flag_name}: expected 64-character hexadecimal SHA-256 digest"
+        )
+    return raw_pin.lower()
+
+
 def verify_external_boundary_receipt(
     receipt: Any,
-    pinned_pubkey_sha256: str | None,
+    pinned_pubkey_sha256: str | None = DEFAULT_PINNED_SIGNER_PUBKEY_SHA256,
     *,
+    pinned_slh_pubkey_sha256: str | None = DEFAULT_PINNED_SLH_PUBKEY_SHA256,
+    allow_custom_signer: bool = False,
+    allow_single_seal_boundary: bool = False,
     now_unix_secs: int | None = None,
     max_age_secs: int = DEFAULT_MAX_AGE_SECS,
     seen_sessions: SeenSessionsStore | set[str] | frozenset[str] | None = None,
 ) -> None:
+    if type(allow_custom_signer) is not bool:
+        raise BoundaryVerificationError("allow_custom_signer must be a bool")
+    if type(allow_single_seal_boundary) is not bool:
+        raise BoundaryVerificationError("allow_single_seal_boundary must be a bool")
+    if type(max_age_secs) is not int or max_age_secs < 1 or max_age_secs > U64_MAX:
+        raise BoundaryVerificationError("max_age_secs must be an integer in [1, 2^64 - 1]")
+    if now_unix_secs is not None and (
+        type(now_unix_secs) is not int or now_unix_secs < 0 or now_unix_secs > U64_MAX
+    ):
+        raise BoundaryVerificationError("now_unix_secs must be None or an integer in [0, 2^64 - 1]")
+
     seen_store = _normalize_seen_sessions(seen_sessions)
-    if not isinstance(receipt, dict):
+    _enforce_exact_json_types(receipt)
+    if type(receipt) is not dict:
         raise BoundaryVerificationError("boundary_receipt must be a JSON object")
 
-    # Explicitly reject unsigned SHA-256 checksum-only boundary receipts (v1.1 PoC class)
     if "receipt_seal" not in receipt and set(receipt.keys()) <= LEGACY_UNSIGNED_BOUNDARY_KEYS:
         if set(receipt.keys()) == LEGACY_UNSIGNED_BOUNDARY_KEYS:
             raise BoundaryVerificationError(
                 f"unsigned SHA-256 checksum-only boundary receipts are rejected fail-closed in v{VERIFIER_VERSION}; "
-                "a cryptographic NIST FIPS 204 ML-DSA-65 receipt_seal signed by the pinned Decern key "
-                "is required (use verify_decern_receipt.py to verify signed Stage-0 counterparty receipts)"
+                "dual-PQ ML-DSA-65 + SLH-DSA-SHA2-128s seals are required "
+                "(use verify_decern_receipt.py to verify Stage-0 counterparty receipts)"
             )
 
-    _require_dict_exact_keys(receipt, SIGNED_BOUNDARY_RECEIPT_KEYS, "boundary_receipt")
+    has_backup_seal = "pq_backup_seal" in receipt
+    if not has_backup_seal:
+        if not allow_single_seal_boundary:
+            raise BoundaryVerificationError(
+                f"single-seal boundary receipts without pq_backup_seal are rejected by default in v{VERIFIER_VERSION}; "
+                "pass --allow-single-seal-boundary only when checking legacy single-seal fixtures"
+            )
+        _require_dict_exact_keys(receipt, SINGLE_SEAL_BOUNDARY_KEYS, "boundary_receipt")
+        backup_seal = None
+    else:
+        _require_dict_exact_keys(receipt, DUAL_SEAL_BOUNDARY_KEYS, "boundary_receipt")
+        backup_seal = _require_dict_exact_keys(
+            receipt.get("pq_backup_seal"), SEAL_KEYS, "boundary_receipt.pq_backup_seal"
+        )
+
+    if allow_custom_signer:
+        if pinned_pubkey_sha256 is not None or pinned_slh_pubkey_sha256 is not None:
+            raise BoundaryVerificationError(
+                "cannot combine allow_custom_signer=True with non-None key pins"
+            )
+        eff_mldsa_pin: str | None = None
+        eff_slh_pin: str | None = None
+    else:
+        if pinned_pubkey_sha256 is None:
+            raise BoundaryVerificationError(
+                "pinned_pubkey_sha256 cannot be None unless allow_custom_signer=True"
+            )
+        eff_mldsa_pin = _validate_api_pin(pinned_pubkey_sha256, "pinned_pubkey_sha256")
+        if has_backup_seal:
+            if pinned_slh_pubkey_sha256 is None:
+                raise BoundaryVerificationError(
+                    "pinned_slh_pubkey_sha256 cannot be None on dual-seal receipt unless allow_custom_signer=True"
+                )
+            eff_slh_pin = _validate_api_pin(pinned_slh_pubkey_sha256, "pinned_slh_pubkey_sha256")
+        else:
+            eff_slh_pin = None
+
     seal = _require_dict_exact_keys(
         receipt.get("receipt_seal"), SEAL_KEYS, "boundary_receipt.receipt_seal"
     )
@@ -804,7 +1157,9 @@ def verify_external_boundary_receipt(
     co_sigs = _require_uint(receipt.get("co_signatures_emitted"), 1, "co_signatures_emitted")
     amount = _require_uint(receipt.get("reconstructed_amount"), U64_MAX, "reconstructed_amount")
     op_flag = _require_uint(receipt.get("reconstructed_op_flag"), 1, "reconstructed_op_flag")
-    approvals = _require_uint(receipt.get("valid_ml_dsa_65_approvals"), 3, "valid_ml_dsa_65_approvals")
+    approvals = _require_uint(
+        receipt.get("valid_ml_dsa_65_approvals"), 3, "valid_ml_dsa_65_approvals"
+    )
 
     approved_digest = _validate_lower_hex(
         receipt.get("approved_intent_sha256"), 64, "approved_intent_sha256"
@@ -815,6 +1170,8 @@ def verify_external_boundary_receipt(
     seal_digest = _validate_lower_hex(
         receipt.get("receipt_seal_sha256"), 64, "receipt_seal_sha256"
     )
+    if wire_digest == ZERO_HASH32_HEX or seal_digest == ZERO_HASH32_HEX:
+        raise BoundaryVerificationError("zero SHA-256 wire or seal digest forbidden")
 
     if seen_store is not None:
         if (
@@ -829,12 +1186,14 @@ def verify_external_boundary_receipt(
 
     expected_wire_digest = sha256_hex(canonical_wire(rail, dest, amount, op_flag, nonce))
     if not hmac.compare_digest(expected_wire_digest, wire_digest):
-        raise BoundaryVerificationError("reconstructed_wire_sha256 does not match length-prefixed wire tuple")
+        raise BoundaryVerificationError(
+            "reconstructed_wire_sha256 does not match length-prefixed wire tuple"
+        )
 
     copy_obj = {
         k: v
         for k, v in receipt.items()
-        if k not in ("receipt_seal_sha256", "receipt_seal")
+        if k not in ("receipt_seal_sha256", "receipt_seal", "pq_backup_seal")
     }
     expected_seal = sha256_hex(
         json.dumps(copy_obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -846,7 +1205,9 @@ def verify_external_boundary_receipt(
         if co_sigs != 1:
             raise BoundaryVerificationError("authorized boundary receipt must emit 1 co-signature")
         if op_flag != 0:
-            raise BoundaryVerificationError("authorized receipt cannot allow DelegateCall (op_flag != 0)")
+            raise BoundaryVerificationError(
+                "authorized receipt cannot allow DelegateCall (op_flag != 0)"
+            )
         if dest != rail.allowlisted_dest:
             raise BoundaryVerificationError("authorized receipt destination is not allowlisted")
         if amount <= 0 or amount > rail.policy_cap:
@@ -857,7 +1218,31 @@ def verify_external_boundary_receipt(
             raise BoundaryVerificationError("intent digest binding mismatch on authorized receipt")
     elif decision in ALLOWED_REFUSAL_REASONS:
         if co_sigs != 0:
-            raise BoundaryVerificationError("refused boundary receipt must have co_signatures_emitted == 0")
+            raise BoundaryVerificationError(
+                "refused boundary receipt must have co_signatures_emitted == 0"
+            )
+        if decision == "REFUSED_DISGUISED_DELEGATECALL" and op_flag == 0:
+            raise BoundaryVerificationError(
+                "contradictory REFUSED_DISGUISED_DELEGATECALL with reconstructed_op_flag == 0"
+            )
+        if decision == "REFUSED_DESTINATION_MISMATCH" and dest == rail.allowlisted_dest:
+            raise BoundaryVerificationError(
+                "contradictory REFUSED_DESTINATION_MISMATCH on allowlisted destination"
+            )
+        if decision == "REFUSED_OVER_POLICY_CAP" and 0 < amount <= rail.policy_cap:
+            raise BoundaryVerificationError(
+                "contradictory REFUSED_OVER_POLICY_CAP on in-bounds positive amount"
+            )
+        if decision == "REFUSED_INTENT_DIGEST_MISMATCH" and hmac.compare_digest(
+            approved_digest, wire_digest
+        ):
+            raise BoundaryVerificationError(
+                "contradictory REFUSED_INTENT_DIGEST_MISMATCH when digests match"
+            )
+        if decision == "REFUSED_SUBQUORUM" and approvals >= 2:
+            raise BoundaryVerificationError(
+                "contradictory REFUSED_SUBQUORUM when valid_ml_dsa_65_approvals >= 2"
+            )
     else:
         raise BoundaryVerificationError(f"unknown decision code: {decision}")
 
@@ -869,6 +1254,8 @@ def verify_external_boundary_receipt(
     seal_pk_sha256 = _validate_lower_hex(
         seal.get("public_key_sha256"), 64, "receipt_seal.public_key_sha256"
     )
+    if seal_pk_sha256 == ZERO_HASH32_HEX:
+        raise BoundaryVerificationError("zero receipt_seal.public_key_sha256 forbidden")
     pk_hex = _validate_lower_hex(
         seal.get("public_key_hex"), ML_DSA_65_PK_HEX_LEN, "receipt_seal.public_key_hex"
     )
@@ -881,20 +1268,63 @@ def verify_external_boundary_receipt(
     actual_pk_sha256 = hashlib.sha256(pk_bytes).hexdigest()
     if not hmac.compare_digest(actual_pk_sha256, seal_pk_sha256):
         raise BoundaryVerificationError("public_key_sha256 does not match SHA-256(public_key_hex)")
-    if pinned_pubkey_sha256 is not None and not hmac.compare_digest(actual_pk_sha256, pinned_pubkey_sha256):
+    if eff_mldsa_pin is not None and not hmac.compare_digest(
+        actual_pk_sha256, eff_mldsa_pin
+    ):
         raise BoundaryVerificationError(
-            f"untrusted signer public_key_sha256 {actual_pk_sha256} does not match pinned key {pinned_pubkey_sha256}"
+            f"untrusted signer public_key_sha256 {actual_pk_sha256} does not match pinned key {eff_mldsa_pin}"
         )
 
     seal_msg = f"{BOUNDARY_SEAL_DOMAIN_TAG}\n{seal_digest}".encode("ascii")
     if not ml_dsa_65_verify(pk_bytes, seal_msg, sig_bytes):
         raise BoundaryVerificationError("ML-DSA-65 cryptographic signature verification failed")
 
+    if backup_seal is not None:
+        b_alg = _clean_token(backup_seal.get("algorithm"), "pq_backup_seal.algorithm")
+        b_tag = _clean_token(backup_seal.get("domain_tag"), "pq_backup_seal.domain_tag")
+        if b_alg != SLH_DSA_128S_ALG or b_tag != BOUNDARY_SLH_DOMAIN_TAG:
+            raise BoundaryVerificationError("invalid pq_backup_seal algorithm or domain_tag")
+        b_pk_sha256 = _validate_lower_hex(
+            backup_seal.get("public_key_sha256"), 64, "pq_backup_seal.public_key_sha256"
+        )
+        if b_pk_sha256 == ZERO_HASH32_HEX or hmac.compare_digest(b_pk_sha256, seal_pk_sha256):
+            raise BoundaryVerificationError(
+                "pq_backup_seal.public_key_sha256 cannot be zero or collide with primary signer"
+            )
+        b_pk_hex = _validate_lower_hex(
+            backup_seal.get("public_key_hex"),
+            SLH_DSA_128S_PK_HEX_LEN,
+            "pq_backup_seal.public_key_hex",
+        )
+        b_sig_hex = _validate_lower_hex(
+            backup_seal.get("signature_hex"),
+            SLH_DSA_128S_SIG_HEX_LEN,
+            "pq_backup_seal.signature_hex",
+        )
+        b_pk = bytes.fromhex(b_pk_hex)
+        b_sig = bytes.fromhex(b_sig_hex)
+        actual_slh_sha256 = hashlib.sha256(b_pk).hexdigest()
+        if not hmac.compare_digest(actual_slh_sha256, b_pk_sha256):
+            raise BoundaryVerificationError(
+                "SLH-DSA-SHA2-128s public_key_sha256 does not match SHA-256(public_key_hex)"
+            )
+        if eff_slh_pin is not None and not hmac.compare_digest(
+            actual_slh_sha256, eff_slh_pin
+        ):
+            raise BoundaryVerificationError(
+                f"untrusted SLH-DSA-SHA2-128s signer {actual_slh_sha256} does not match pinned key {eff_slh_pin}"
+            )
+        slh_msg = f"{BOUNDARY_SLH_DOMAIN_TAG}\n{seal_digest}".encode("ascii")
+        if not slh_dsa_sha2_128s_verify(b_pk, slh_msg, b_sig):
+            raise BoundaryVerificationError(
+                "SLH-DSA-SHA2-128s backup signature verification failed"
+            )
+
 
 def run_exhaustive_check() -> int:
     wire_mutations = ("clean", "disguised_delegatecall", "destination_swap", "over_cap_10x")
     quorum_counts = (0, 1, 2, 3)
-    freshness_states = ("fresh", "replayed_nonce", "expired_ttl")
+    freshness_states = ("fresh", "replayed_nonce", "expired_ttl", "rolled_back_epoch")
     binding_states = ("matches_clean_intent", "bound_to_other_tx", "corrupted_intent_digest")
     caller_bypass_attempts = (False, True)
 
@@ -905,7 +1335,12 @@ def run_exhaustive_check() -> int:
     offline_tamper_catches = 0
 
     for rail, mutation, quorum, freshness, binding, bypass_attempt in itertools.product(
-        RAILS, wire_mutations, quorum_counts, freshness_states, binding_states, caller_bypass_attempts
+        RAILS,
+        wire_mutations,
+        quorum_counts,
+        freshness_states,
+        binding_states,
+        caller_bypass_attempts,
     ):
         total_states += 1
         nonce = f"nonce-{total_states:04d}"
@@ -931,6 +1366,7 @@ def run_exhaustive_check() -> int:
 
         nonce_consumed = freshness == "replayed_nonce"
         ttl_expired = freshness == "expired_ttl"
+        epoch_rolled_back = freshness == "rolled_back_epoch"
 
         effective_quorum = 0 if bypass_attempt else quorum
 
@@ -945,6 +1381,7 @@ def run_exhaustive_check() -> int:
             nonce_consumed=nonce_consumed,
             ttl_expired=ttl_expired,
             caller_holds_vault_key=False,
+            epoch_rolled_back=epoch_rolled_back,
         )
 
         should_allow = (
@@ -955,55 +1392,77 @@ def run_exhaustive_check() -> int:
         )
 
         if should_allow:
-            assert receipt["co_signatures_emitted"] == 1, f"False refusal on valid state {total_states}"
+            assert (
+                receipt["co_signatures_emitted"] == 1
+            ), f"False refusal on valid state {total_states}"
             authorized_states += 1
         else:
             if receipt["co_signatures_emitted"] != 0:
                 unauthorized_cosigs += 1
-            assert receipt["co_signatures_emitted"] == 0, f"Safety violation on state {total_states}"
+            assert (
+                receipt["co_signatures_emitted"] == 0
+            ), f"Safety violation on state {total_states}"
             refused_states += 1
 
-        assert _check_model_state_commitment(receipt), f"Valid state failed commitment check at {total_states}"
+        assert _check_model_state_commitment(
+            receipt
+        ), f"Valid state failed commitment check at {total_states}"
         tampered = dict(receipt)
         tampered["reconstructed_amount"] = receipt["reconstructed_amount"] + 1
-        assert not _check_model_state_commitment(tampered), f"Tampered (+1) not caught at state {total_states}"
+        assert not _check_model_state_commitment(
+            tampered
+        ), f"Tampered (+1) not caught at state {total_states}"
         offline_tamper_catches += 1
 
     print(f"DECERN BLACK-BOX BOUNDARY MODEL CHECKER v{VERIFIER_VERSION}")
-    print("=" * 66)
-    print(f"Exhaustive Cartesian states evaluated : {total_states}")
-    print(f"Authorized states (valid 2-of-3/3-of-3): {authorized_states}")
-    print(f"Refused attack/mismatch/replay states : {refused_states}")
-    print(f"Unauthorized co-signatures emitted    : {unauthorized_cosigs}")
-    print(f"Offline +1 tamper mutations caught    : {offline_tamper_catches}/{total_states}")
-    print("-" * 66)
-    print("INV-1 (Zero Caller Keys / No Bypass)  : PASS")
-    print("INV-2 (Length-Prefixed Wire Binding)  : PASS")
-    print("INV-3 (2-of-3 Quorum & Nonce Replay)  : PASS")
-    print("INV-4 (Offline Receipt Tamper Check)  : PASS")
-    print("=" * 66)
+    print("=" * 68)
+    print(f"Exhaustive Cartesian states evaluated   : {total_states}")
+    print(f"Authorized states (valid 2-of-3/3-of-3)  : {authorized_states}")
+    print(f"Refused attack/mismatch/replay/rollback : {refused_states}")
+    print(f"Unauthorized co-signatures emitted      : {unauthorized_cosigs}")
+    print(f"Offline +1 tamper mutations caught      : {offline_tamper_catches}/{total_states}")
+    print("-" * 68)
+    print("INV-1 (Zero Caller Keys / No Bypass)    : PASS")
+    print("INV-2 (Length-Prefixed Wire Binding)    : PASS")
+    print("INV-3 (2-of-3 Quorum, Nonce & Epoch)    : PASS")
+    print("INV-4 (Offline Receipt Tamper Check)    : PASS")
+    print("=" * 68)
     print("RESULT: ALL 4 PUBLIC BLACK-BOX BOUNDARY INVARIANTS VERIFIED (EXIT 0).")
     return 0
 
 
-def _resolve_cli_signer_pin(raw_pin: str | None, allow_custom_signer: bool) -> str | None:
-    if allow_custom_signer and raw_pin is not None:
+def _resolve_cli_pins(
+    raw_mldsa_pin: str | None,
+    raw_slh_pin: str | None,
+    allow_custom_signer: bool,
+) -> tuple[str | None, str | None]:
+    if allow_custom_signer and (raw_mldsa_pin is not None or raw_slh_pin is not None):
         raise BoundaryVerificationError(
-            "cannot combine --allow-custom-signer with --pin-pubkey-sha256"
+            "cannot combine --allow-custom-signer with --pin-pubkey-sha256 or --pin-slh-pubkey-sha256"
         )
     if allow_custom_signer:
-        return None
-    effective = DEFAULT_PINNED_SIGNER_PUBKEY_SHA256 if raw_pin is None else raw_pin
+        return None, None
+    eff_mldsa = DEFAULT_PINNED_SIGNER_PUBKEY_SHA256 if raw_mldsa_pin is None else raw_mldsa_pin
     if (
-        not isinstance(effective, str)
-        or not effective.isascii()
-        or len(effective) != 64
-        or any(ch not in HEX_ANY_CHARS for ch in effective)
+        not isinstance(eff_mldsa, str)
+        or not eff_mldsa.isascii()
+        or len(eff_mldsa) != 64
+        or any(ch not in HEX_ANY_CHARS for ch in eff_mldsa)
     ):
         raise BoundaryVerificationError(
             "invalid --pin-pubkey-sha256: expected 64-character hexadecimal SHA-256 digest"
         )
-    return effective.lower()
+    eff_slh = DEFAULT_PINNED_SLH_PUBKEY_SHA256 if raw_slh_pin is None else raw_slh_pin
+    if (
+        not isinstance(eff_slh, str)
+        or not eff_slh.isascii()
+        or len(eff_slh) != 64
+        or any(ch not in HEX_ANY_CHARS for ch in eff_slh)
+    ):
+        raise BoundaryVerificationError(
+            "invalid --pin-slh-pubkey-sha256: expected 64-character hexadecimal SHA-256 digest"
+        )
+    return eff_mldsa.lower(), eff_slh.lower()
 
 
 def _parse_cli_uint(raw_val: str | None, name: str, minimum: int = 0) -> int | None:
@@ -1011,6 +1470,8 @@ def _parse_cli_uint(raw_val: str | None, name: str, minimum: int = 0) -> int | N
         return None
     if not raw_val.isascii() or not raw_val.isdigit():
         raise BoundaryVerificationError(f"invalid {name}: expected non-negative ASCII integer")
+    if len(raw_val) > MAX_INT_DIGITS:
+        raise BoundaryVerificationError(f"out-of-range {name}: exceeds max digits ({MAX_INT_DIGITS})")
     val = int(raw_val)
     if val < minimum or val > U64_MAX:
         raise BoundaryVerificationError(f"out-of-range {name}: {val}")
@@ -1055,14 +1516,14 @@ def main() -> int:
     parser = _FailClosedArgumentParser(
         description=(
             f"Decern black-box boundary invariant checker (v{VERIFIER_VERSION}: "
-            "864-state model + pinned ML-DSA-65 receipt verifier)."
+            "1152-state model + dual-PQ ML-DSA-65 & SLH-DSA-SHA2-128s receipt verifier)."
         )
     )
     parser.add_argument(
         "--verify-receipt",
         type=pathlib.Path,
         default=None,
-        help="Boundary receipt JSON path to verify fail-closed (requires pinned ML-DSA-65 receipt_seal)",
+        help="Boundary receipt JSON path to verify fail-closed (requires dual-PQ seals by default)",
     )
     parser.add_argument(
         "--pin-pubkey-sha256",
@@ -1073,9 +1534,22 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--pin-slh-pubkey-sha256",
+        default=None,
+        help=(
+            "Expected 64-char SHA-256 hex of the SLH-DSA-SHA2-128s backup signer key "
+            f"(defaults to {DEFAULT_PINNED_SLH_PUBKEY_SHA256})"
+        ),
+    )
+    parser.add_argument(
         "--allow-custom-signer",
         action="store_true",
-        help="Explicitly allow non-default ML-DSA-65 signer keys (external test harnesses only)",
+        help="Explicitly allow non-default signer keys (external test harnesses only)",
+    )
+    parser.add_argument(
+        "--allow-single-seal-boundary",
+        action="store_true",
+        help="Explicitly allow legacy v1.2 single-seal boundary receipts without pq_backup_seal",
     )
     parser.add_argument(
         "--now-unix-secs",
@@ -1097,9 +1571,26 @@ def main() -> int:
     try:
         args = parser.parse_args()
         if args.verify_receipt is None:
+            if any(
+                val is not None and val is not False
+                for val in (
+                    args.pin_pubkey_sha256,
+                    args.pin_slh_pubkey_sha256,
+                    args.allow_custom_signer,
+                    args.allow_single_seal_boundary,
+                    args.now_unix_secs,
+                    args.max_age_secs,
+                    args.seen_sessions_file,
+                )
+            ):
+                raise BoundaryVerificationError(
+                    "receipt verification flags require --verify-receipt <file.json> (refusing silent CLI no-op)"
+                )
             return run_exhaustive_check()
 
-        cli_pin = _resolve_cli_signer_pin(args.pin_pubkey_sha256, args.allow_custom_signer)
+        mldsa_pin, slh_pin = _resolve_cli_pins(
+            args.pin_pubkey_sha256, args.pin_slh_pubkey_sha256, args.allow_custom_signer
+        )
         now_unix_secs = _parse_cli_uint(args.now_unix_secs, "--now-unix-secs")
         if args.max_age_secs is not None and now_unix_secs is None:
             raise BoundaryVerificationError(
@@ -1117,20 +1608,34 @@ def main() -> int:
         doc = _parse_hardened_json(raw, str(args.verify_receipt))
         if not isinstance(doc, dict):
             raise BoundaryVerificationError("JSON root must be a boundary receipt object")
+        has_slh = "pq_backup_seal" in doc
+        if not has_slh and args.pin_slh_pubkey_sha256 is not None:
+            raise BoundaryVerificationError(
+                "cannot pass --pin-slh-pubkey-sha256 on single-seal boundary receipt without pq_backup_seal"
+            )
 
         verify_external_boundary_receipt(
             doc,
-            cli_pin,
+            mldsa_pin,
+            pinned_slh_pubkey_sha256=(slh_pin if has_slh else None),
+            allow_custom_signer=args.allow_custom_signer,
+            allow_single_seal_boundary=args.allow_single_seal_boundary,
             now_unix_secs=now_unix_secs,
             max_age_secs=max_age_secs,
             seen_sessions=seen_sessions,
         )
-        if cli_pin is not None:
-            sig_status = f"pinned ML-DSA-65 signature valid, pin={cli_pin}"
+        if mldsa_pin is not None:
+            if has_slh:
+                sig_status = (
+                    f"pinned dual-PQ ML-DSA-65 + SLH-DSA-SHA2-128s signatures valid, "
+                    f"mldsa_pin={mldsa_pin}, slh_pin={slh_pin}"
+                )
+            else:
+                sig_status = f"pinned single-seal ML-DSA-65 signature valid, pin={mldsa_pin}"
         else:
             actual_signer = doc["receipt_seal"]["public_key_sha256"]
             sig_status = (
-                "custom-signer ML-DSA-65 signature valid "
+                "custom-signer cryptographic signature valid "
                 f"(key pinning disabled), signer_pubkey_sha256={actual_signer}"
             )
         print(
@@ -1139,10 +1644,13 @@ def main() -> int:
         )
         return 0
     except BoundaryVerificationError as exc:
-        print(f"VERIFY_FAILED: {exc}", file=sys.stderr)
+        print(f"VERIFY_FAILED: {_sanitize_terminal_text(str(exc))}", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001
-        print(f"VERIFY_FAILED: unexpected internal error: {exc}", file=sys.stderr)
+        print(
+            f"VERIFY_FAILED: unexpected internal error: {_sanitize_terminal_text(str(exc))}",
+            file=sys.stderr,
+        )
         return 1
 
 

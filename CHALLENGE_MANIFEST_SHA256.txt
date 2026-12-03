@@ -1,19 +1,22 @@
-DECERN PUBLIC CHALLENGE ARTIFACTS MANIFEST v1.2.1 (SHA-256)
+DECERN PUBLIC CHALLENGE ARTIFACTS MANIFEST v1.3.0 (SHA-256)
 ==============================================================================
-Generated (Pacific first): 2026-11-30 17:12 PT / 2026-12-01 01:12 UTC
-Release Version          : v1.2.1 (offline staging; zero git pushes or deploys)
-Gate 1 (INRIA ProVerif)  : PASS (Proverif 2.05, 3/3 queries proven true, exit 0)
-  Query 1 RESULT         : RESULT not event(DecernReleasedCoSignature(tx(ch,tgt,rcpt,amt,op_delegatecall),nonce_3)) is true.
-  Query 2 RESULT         : RESULT not event(DecernReleasedCoSignature(tx(chain_mainnet,tgt,rcpt,amt,op),nonce_3)) is true.
-  Query 3 RESULT         : RESULT inj-event(DecernReleasedCoSignature(raw_tx_bytes,nonce_3)) ==> (inj-event(Approver1Approved(raw_tx_bytes,nonce_3)) && inj-event(Approver2Approved(raw_tx_bytes,nonce_3))) || (inj-event(Approver1Approved(raw_tx_bytes,nonce_3)) && inj-event(Approver3Approved(raw_tx_bytes,nonce_3))) || (inj-event(Approver2Approved(raw_tx_bytes,nonce_3)) && inj-event(Approver3Approved(raw_tx_bytes,nonce_3))) is true.
-Gate 2 (QA & Fuzz Suite) : PASS (72/72 QA checks + 239 runtime type checks + 6 positive + 99 hostile fuzz vectors, 0 false accepts, 0 tracebacks)
-Gate 3 (Airlock V2)      : PASS (feat/airlock-v2-attack-arena 85519705bb52a84f138e0b18a5da2bd9e8e84bdb, 21/21 green)
+Generated (Pacific first): 2026-12-03 12:49 PT / 2026-12-03 20:49 UTC
+Release Version          : v1.3.0 (offline staging; zero git pushes or deploys)
+Gate 1 (INRIA ProVerif)  : PASS (Proverif 2.05, 6/6 queries proven true, exit 0)
+  Query 1 RESULT         : RESULT not event(DecernReleasedDualSeal(tx(ch,tgt,rcpt,amt,op_delegatecall),ep_6,nonce_6)) is true.
+  Query 2 RESULT         : RESULT not event(DecernReleasedDualSeal(tx(chain_mainnet,tgt,rcpt,amt,op),ep_6,nonce_6)) is true.
+  Query 3 RESULT         : RESULT not event(DecernReleasedDualSeal(raw_tx,epoch_stale,nonce_6)) is true.
+  Query 4 RESULT         : RESULT event(OfflineVerifierAcceptedReceipt(raw_tx,ep_6,nonce_6)) ==> event(DecernReleasedDualSeal(raw_tx,ep_6,nonce_6)) is true.
+  Query 5 RESULT         : RESULT inj-event(DecernReleasedDualSeal(raw_tx_bytes,ep_6,nonce_6)) ==> ep_6 = epoch_active && ((inj-event(Approver1Approved(raw_tx_bytes,ep_6,nonce_6)) && inj-event(Approver2Approved(raw_tx_bytes,ep_6,nonce_6))) || (inj-event(Approver1Approved(raw_tx_bytes,ep_6,nonce_6)) && inj-event(Approver3Approved(raw_tx_bytes,ep_6,nonce_6))) || (inj-event(Approver2Approved(raw_tx_bytes,ep_6,nonce_6)) && inj-event(Approver3Approved(raw_tx_bytes,ep_6,nonce_6)))) is true.
+  Query 6 RESULT         : RESULT event(HedgeVerifierAcceptedReceipt(raw_tx,ep_6,nonce_6)) ==> event(HedgeGateReleasedDualSeal(raw_tx,ep_6,nonce_6)) is true.
+Gate 2 (QA, Creative & Fuzz): PASS (120/120 QA & historical exploit checks + 258 runtime/API checks + 121/121 hostile fuzz vectors, 0 false accepts, 0 tracebacks)
+Gate 3 (Rust Workspace)  : PASS (280/280 tests across 49 suites, 0 clippy warnings, 0 bytes diff on frozen Phase-1 crates)
 ==============================================================================
 FILENAME                                         BYTES  SHA256
-decern_boundary.pv                                7496  d056b8620fc6d437a62822197ff1fc467ed831cc8780af6a322d72973f161199
-sample_authorized_receipt.json                   12164  f64c0b3a6255b29d1abb22a7f945dde751c091cd11c260d8b7c938a2846145c8
-sample_blocked_delegatecall_receipt.json         12172  8b0d1a14405dad1826c7384a10354c5879d1aa5e3aee9c2bd0361535d9cfbf92
-sample_tampered_receipt.json                     12164  5200bfcc6976297a8408bc9a26892f06466bc7495a0b7f0f2d98a93526669e9d
-verify_decern_boundary.py                        43774  9c6b63822ed1729be0a3087e46ce6e950adb0144cc2fdb071fa359f411f8ee15
-verify_decern_receipt.py                         55265  1e087a8054284c536f3f808d8abb90742eb888821b90ce4a2aa0d3da15bf5907
+decern_boundary.pv                               12972  17d6c42d1c6c43ddeabd44bbe0b059300e153649dab7dc08c9c14c176e94fc7d
+sample_authorized_receipt.json                   29636  c14b79664857e49481b926d60b7012023a669a00ed74cdaba43deee9f3dd732d
+sample_blocked_delegatecall_receipt.json         29644  a811b12662d010d178d47d165043b61de425aad65eed2e3a5a3040a561b58b2c
+sample_tampered_receipt.json                     29636  0285a76771d04682856587a92ef50e47d86314cb7592dcb507e484dfbc9f39e6
+verify_decern_boundary.py                        62473  d9770ad9abcbb8a239776db5effb19460716fa60bffcfc81a6185fdf1a49b879
+verify_decern_receipt.py                        112105  f29c57bc1cbae8b7a3666d2c6fdf9b08d34039fead6206ffd5ed4b4ec3cd5257
 ==============================================================================
