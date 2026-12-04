@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-verify_decern_boundary.py (v1.3.0)
+verify_decern_boundary.py (v1.3.1)
 Standalone Black-Box Boundary Invariant & Dual-PQ Signed Receipt Checker for Decern
 
 Scope & Honesty Notice:
@@ -18,14 +18,24 @@ Scope & Honesty Notice:
     INV-3: Strict 2-of-3 approval quorum + single-use nonce + monotonic epoch + TTL.
     INV-4: Standalone offline receipt tamper detection (+1 unit or field edit).
 
-  When invoked with --verify-receipt <file.json>, v1.3.0 strictly rejects
+  When invoked with --verify-receipt <file.json>, v1.3.1 strictly rejects
   unsigned SHA-256 checksum-only receipts fail-closed, rejects single-seal
-  downgrades unless --allow-single-seal-boundary is passed, enforces strict
-  runtime API type/range guards inside evaluate_decern_gate(), normalizes
-  16B/32B hex IDs across case and 0x/0X prefixes in --seen-sessions-file, and
-  verifies BOTH NIST FIPS 204 ML-DSA-65 (receipt_seal) AND NIST FIPS 205
-  SLH-DSA-SHA2-128s (pq_backup_seal) signatures against the pinned Decern trust
-  anchors unless --allow-custom-signer is explicitly passed.
+  downgrades unless --allow-single-seal-boundary is passed, enforces exact
+  RailSpec identity and runtime API type/range guards inside
+  evaluate_decern_gate(), binds authority_epoch, policy_id, and chain_id into
+  canonical_wire() and boundary receipts with --min-authority-epoch floor
+  enforcement, enforces deterministic refusal-reason precedence, normalizes
+  16B/32B hex IDs across case and 0x/0X prefixes in --seen-sessions-file and
+  SeenSessionsStore, and verifies BOTH NIST FIPS 204 ML-DSA-65 (receipt_seal)
+  AND NIST FIPS 205 SLH-DSA-SHA2-128s (pq_backup_seal) signatures against the
+  pinned Decern trust anchors unless --allow-custom-signer is explicitly passed.
+
+  Harness Boundary Notice:
+  evaluate_decern_gate() is a pure stateless reference function whose
+  valid_ml_dsa_65_approvals, nonce_consumed, ttl_expired, and epoch_rolled_back
+  parameters are caller-supplied inputs. Production cryptographic approver
+  signature verification and durable ACID replay/epoch enforcement live in the
+  Rust Stage-0 gate.
 
   Tip: Pass '--' before untrusted receipt file paths so leading-dash filenames
   cannot be parsed as CLI flags.
@@ -49,8 +59,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-VERIFIER_VERSION = "1.3.0"
-BOUNDARY_WIRE_TAG = "decern.boundary.wire.v1.2"
+VERIFIER_VERSION = "1.3.1"
+BOUNDARY_WIRE_TAG = "decern.boundary.wire.v1.3.1"
 BOUNDARY_SEAL_DOMAIN_TAG = "decern.boundary.receipt.seal.v1.2"
 BOUNDARY_SLH_DOMAIN_TAG = "decern.boundary.receipt.slh_dsa_sha2_128s.v1.3"
 
@@ -147,6 +157,7 @@ LEGACY_UNSIGNED_BOUNDARY_KEYS = frozenset(
     {
         "rail_id",
         "policy_id",
+        "authority_epoch",
         "session_id",
         "nonce",
         "evaluated_at_unix_secs",
@@ -181,6 +192,7 @@ SEAL_KEYS = frozenset(
 class RailSpec:
     rail_id: str
     policy_id: str
+    chain_id: str
     policy_cap: int
     allowlisted_dest: str
     safe_operation_flag: int  # 0 = standard Call, 1 = DelegateCall (forbidden)
@@ -190,6 +202,7 @@ RAILS: tuple[RailSpec, ...] = (
     RailSpec(
         "evm_sepolia_safe_usdc",
         "evm-sepolia-safe-usdc-v1",
+        "eip155:11155111",
         2_500_000,
         "0x71C95911E9a5D330f4D621842EC243EE1343292e",
         0,
@@ -197,6 +210,7 @@ RAILS: tuple[RailSpec, ...] = (
     RailSpec(
         "evm_token_mint_supply_cap",
         "evm-token-mint-supply-v1",
+        "eip155:11155111",
         1_000_000,
         "0x71C95911E9a5D330f4D621842EC243EE1343292e",
         0,
@@ -204,6 +218,7 @@ RAILS: tuple[RailSpec, ...] = (
     RailSpec(
         "bitcoin_signet_taproot",
         "bitcoin-signet-taproot-v1",
+        "bip122:signet",
         2_500_000_000,
         "tb1qallowlistedcoldvault0000000000000000000",
         0,
@@ -237,11 +252,30 @@ def _lp(field: str) -> str:
     return f"{encoded_len}:{field}"
 
 
-def canonical_wire(rail: RailSpec, dest: str, amount: int, op_flag: int, nonce: str) -> str:
-    """Domain-tagged, length-prefixed wire tuple encoding (injective across all strings)."""
+def _require_registered_rail(rail: Any) -> RailSpec:
+    if type(rail) is not RailSpec or not any(rail is r for r in RAILS):
+        raise BoundaryVerificationError("rail must be one of the registered RAILS specifications")
+    return rail
+
+
+def canonical_wire(
+    rail: RailSpec,
+    dest: str,
+    amount: int,
+    op_flag: int,
+    nonce: str,
+    authority_epoch: int = 1,
+) -> str:
+    """Domain-tagged, length-prefixed wire tuple encoding bound to policy, chain, and epoch."""
+    rail = _require_registered_rail(rail)
+    if type(authority_epoch) is not int or authority_epoch < 0 or authority_epoch > U64_MAX:
+        raise BoundaryVerificationError("authority_epoch must be an integer in [0, 2^64 - 1]")
     return (
         f"{BOUNDARY_WIRE_TAG}|"
         f"{_lp(rail.rail_id)}"
+        f"{_lp(rail.policy_id)}"
+        f"{_lp(rail.chain_id)}"
+        f"{_lp(f'epoch={authority_epoch}')}"
         f"{_lp(dest)}"
         f"{_lp(str(amount))}"
         f"{_lp(str(op_flag))}"
@@ -261,9 +295,10 @@ def evaluate_decern_gate(
     ttl_expired: bool,
     caller_holds_vault_key: bool,
     epoch_rolled_back: bool = False,
+    authority_epoch: int = 1,
+    min_authority_epoch: int = 1,
 ) -> dict[str, Any]:
-    if not isinstance(rail, RailSpec) or rail not in RAILS:
-        raise BoundaryVerificationError("rail must be one of the registered RAILS specifications")
+    rail = _require_registered_rail(rail)
     if type(caller_holds_vault_key) is not bool:
         raise BoundaryVerificationError("caller_holds_vault_key must be a bool")
     if caller_holds_vault_key:
@@ -276,6 +311,14 @@ def evaluate_decern_gate(
         raise BoundaryVerificationError("ttl_expired must be a bool")
     if type(epoch_rolled_back) is not bool:
         raise BoundaryVerificationError("epoch_rolled_back must be a bool")
+    if type(authority_epoch) is not int or authority_epoch < 0 or authority_epoch > U64_MAX:
+        raise BoundaryVerificationError("authority_epoch must be an integer in [0, 2^64 - 1]")
+    if (
+        type(min_authority_epoch) is not int
+        or min_authority_epoch < 1
+        or min_authority_epoch > U64_MAX
+    ):
+        raise BoundaryVerificationError("min_authority_epoch must be an integer in [1, 2^64 - 1]")
     if type(raw_wire_amount) is not int or raw_wire_amount < 0 or raw_wire_amount > U64_MAX:
         raise BoundaryVerificationError("raw_wire_amount must be an integer in [0, 2^64 - 1]")
     if type(raw_wire_op_flag) is not int or raw_wire_op_flag not in (0, 1):
@@ -301,7 +344,12 @@ def evaluate_decern_gate(
     )
 
     reconstructed_wire = canonical_wire(
-        rail, raw_wire_dest, raw_wire_amount, raw_wire_op_flag, nonce
+        rail,
+        raw_wire_dest,
+        raw_wire_amount,
+        raw_wire_op_flag,
+        nonce,
+        authority_epoch=authority_epoch,
     )
     reconstructed_digest = sha256_hex(reconstructed_wire)
 
@@ -320,7 +368,7 @@ def evaluate_decern_gate(
         reasons.append("REFUSED_REPLAYED_NONCE")
     if ttl_expired:
         reasons.append("REFUSED_EXPIRED_APPROVAL")
-    if epoch_rolled_back:
+    if epoch_rolled_back or authority_epoch < min_authority_epoch:
         reasons.append("REFUSED_EPOCH_ROLLBACK")
 
     authorized = len(reasons) == 0
@@ -328,6 +376,9 @@ def evaluate_decern_gate(
 
     receipt: dict[str, Any] = {
         "rail_id": rail.rail_id,
+        "policy_id": rail.policy_id,
+        "chain_id": rail.chain_id,
+        "authority_epoch": authority_epoch,
         "nonce": nonce,
         "decision": decision,
         "co_signatures_emitted": 1 if authorized else 0,
@@ -988,25 +1039,45 @@ def _require_dict_exact_keys(
 
 @dataclass(frozen=True)
 class SeenSessionsStore:
+    """Replay lookup table keeping non-hex tokens exact while normalizing 16B/32B hex IDs."""
+
     exact_tokens: frozenset[str]
     hex32_digests: frozenset[str]
+    hex16_sessions: frozenset[str] = frozenset()
 
 
-def _parse_seen_entry(raw_item: str) -> tuple[str, str | None]:
+def _parse_seen_entry(raw_item: str) -> tuple[str, str | None, str | None]:
     entry = raw_item.strip()
     if not entry:
         raise BoundaryVerificationError("empty entry forbidden in seen-sessions JSON array")
     entry = _clean_token(entry, "seen_session_entry")
     if entry.startswith(("0x", "0X")):
         body = entry[2:]
-        if len(body) != 64 or any(ch not in HEX_ANY_CHARS for ch in body):
-            raise BoundaryVerificationError(
-                f"malformed 0x-prefixed 32-byte hex digest in seen-sessions file: {entry!r}"
-            )
-        return entry, body.lower()
+        if len(body) == 64 and all(ch in HEX_ANY_CHARS for ch in body):
+            return entry, body.lower(), None
+        if len(body) == 32 and all(ch in HEX_ANY_CHARS for ch in body):
+            return entry, None, body.lower()
+        raise BoundaryVerificationError(
+            f"malformed 0x-prefixed hex entry in seen-sessions file: {entry!r}"
+        )
     if len(entry) == 64 and all(ch in HEX_ANY_CHARS for ch in entry):
-        return entry, entry.lower()
-    return entry, None
+        return entry, entry.lower(), None
+    if len(entry) == 32 and all(ch in HEX_ANY_CHARS for ch in entry):
+        return entry, None, entry.lower()
+    return entry, None, None
+
+
+def _canonical_hex_id(value: str) -> tuple[str | None, str | None]:
+    """Extracts canonical lowercase 32B or 16B hex form from a token if hex-encoded."""
+    if value.startswith(("0x", "0X")):
+        body = value[2:]
+    else:
+        body = value
+    if len(body) == 64 and all(ch in HEX_ANY_CHARS for ch in body):
+        return body.lower(), None
+    if len(body) == 32 and all(ch in HEX_ANY_CHARS for ch in body):
+        return None, body.lower()
+    return None, None
 
 
 def _normalize_seen_sessions(
@@ -1014,18 +1085,38 @@ def _normalize_seen_sessions(
 ) -> SeenSessionsStore | None:
     if seen_sessions is None:
         return None
+    raw_items: list[Any]
     if isinstance(seen_sessions, SeenSessionsStore):
-        return seen_sessions
+        if type(seen_sessions) is not SeenSessionsStore:
+            raise BoundaryVerificationError("seen_sessions must be an exact SeenSessionsStore")
+        raw_items = []
+        for bucket in (
+            seen_sessions.exact_tokens,
+            seen_sessions.hex32_digests,
+            seen_sessions.hex16_sessions,
+        ):
+            if not isinstance(bucket, (set, frozenset, list, tuple)):
+                raise BoundaryVerificationError("SeenSessionsStore fields must be string collections")
+            raw_items.extend(bucket)
+    elif isinstance(seen_sessions, (set, frozenset)):
+        raw_items = list(seen_sessions)
+    else:
+        raise BoundaryVerificationError(
+            "seen_sessions must be None, SeenSessionsStore, set[str], or frozenset[str]"
+        )
     exact: set[str] = set()
     hex32: set[str] = set()
-    for raw_item in seen_sessions:
+    hex16: set[str] = set()
+    for raw_item in raw_items:
         if type(raw_item) is not str:
             raise BoundaryVerificationError("seen_sessions entry must be a string")
-        tok, hex_norm = _parse_seen_entry(raw_item)
+        tok, h32, h16 = _parse_seen_entry(raw_item)
         exact.add(tok)
-        if hex_norm is not None:
-            hex32.add(hex_norm)
-    return SeenSessionsStore(frozenset(exact), frozenset(hex32))
+        if h32 is not None:
+            hex32.add(h32)
+        if h16 is not None:
+            hex16.add(h16)
+    return SeenSessionsStore(frozenset(exact), frozenset(hex32), frozenset(hex16))
 
 
 def _validate_api_pin(raw_pin: Any, flag_name: str) -> str:
@@ -1050,6 +1141,7 @@ def verify_external_boundary_receipt(
     allow_single_seal_boundary: bool = False,
     now_unix_secs: int | None = None,
     max_age_secs: int = DEFAULT_MAX_AGE_SECS,
+    min_authority_epoch: int = 1,
     seen_sessions: SeenSessionsStore | set[str] | frozenset[str] | None = None,
 ) -> None:
     if type(allow_custom_signer) is not bool:
@@ -1058,6 +1150,12 @@ def verify_external_boundary_receipt(
         raise BoundaryVerificationError("allow_single_seal_boundary must be a bool")
     if type(max_age_secs) is not int or max_age_secs < 1 or max_age_secs > U64_MAX:
         raise BoundaryVerificationError("max_age_secs must be an integer in [1, 2^64 - 1]")
+    if (
+        type(min_authority_epoch) is not int
+        or min_authority_epoch < 1
+        or min_authority_epoch > U64_MAX
+    ):
+        raise BoundaryVerificationError("min_authority_epoch must be an integer in [1, 2^64 - 1]")
     if now_unix_secs is not None and (
         type(now_unix_secs) is not int or now_unix_secs < 0 or now_unix_secs > U64_MAX
     ):
@@ -1128,6 +1226,9 @@ def verify_external_boundary_receipt(
             f"policy_id mismatch for {rail_id}: expected {rail.policy_id}, got {policy_id}"
         )
 
+    authority_epoch = _require_uint(
+        receipt.get("authority_epoch"), U64_MAX, "authority_epoch"
+    )
     session_id = _clean_token(receipt.get("session_id"), "session_id")
     nonce = _clean_token(receipt.get("nonce"), "nonce")
     decision = _clean_token(receipt.get("decision"), "decision")
@@ -1174,9 +1275,15 @@ def verify_external_boundary_receipt(
         raise BoundaryVerificationError("zero SHA-256 wire or seal digest forbidden")
 
     if seen_store is not None:
+        sess_h32, sess_h16 = _canonical_hex_id(session_id)
+        nonce_h32, nonce_h16 = _canonical_hex_id(nonce)
         if (
             session_id in seen_store.exact_tokens
             or nonce in seen_store.exact_tokens
+            or (sess_h32 is not None and sess_h32 in seen_store.hex32_digests)
+            or (sess_h16 is not None and sess_h16 in seen_store.hex16_sessions)
+            or (nonce_h32 is not None and nonce_h32 in seen_store.hex32_digests)
+            or (nonce_h16 is not None and nonce_h16 in seen_store.hex16_sessions)
             or seal_digest in seen_store.hex32_digests
             or wire_digest in seen_store.hex32_digests
         ):
@@ -1184,7 +1291,9 @@ def verify_external_boundary_receipt(
                 f"replayed session_id, nonce, or receipt digest rejected: {session_id} / {nonce}"
             )
 
-    expected_wire_digest = sha256_hex(canonical_wire(rail, dest, amount, op_flag, nonce))
+    expected_wire_digest = sha256_hex(
+        canonical_wire(rail, dest, amount, op_flag, nonce, authority_epoch=authority_epoch)
+    )
     if not hmac.compare_digest(expected_wire_digest, wire_digest):
         raise BoundaryVerificationError(
             "reconstructed_wire_sha256 does not match length-prefixed wire tuple"
@@ -1201,6 +1310,18 @@ def verify_external_boundary_receipt(
     if not hmac.compare_digest(expected_seal, seal_digest):
         raise BoundaryVerificationError("receipt_seal_sha256 mismatch")
 
+    observable_reasons: list[str] = []
+    if op_flag != 0:
+        observable_reasons.append("REFUSED_DISGUISED_DELEGATECALL")
+    if dest != rail.allowlisted_dest:
+        observable_reasons.append("REFUSED_DESTINATION_MISMATCH")
+    if amount <= 0 or amount > rail.policy_cap:
+        observable_reasons.append("REFUSED_OVER_POLICY_CAP")
+    if not hmac.compare_digest(approved_digest, wire_digest):
+        observable_reasons.append("REFUSED_INTENT_DIGEST_MISMATCH")
+    if approvals < 2:
+        observable_reasons.append("REFUSED_SUBQUORUM")
+
     if decision == "AUTHORIZED_QUORUM_MATCH":
         if co_sigs != 1:
             raise BoundaryVerificationError("authorized boundary receipt must emit 1 co-signature")
@@ -1216,33 +1337,29 @@ def verify_external_boundary_receipt(
             raise BoundaryVerificationError("authorized receipt has subquorum approvals (< 2)")
         if not hmac.compare_digest(approved_digest, wire_digest):
             raise BoundaryVerificationError("intent digest binding mismatch on authorized receipt")
+        if authority_epoch < min_authority_epoch:
+            raise BoundaryVerificationError(
+                f"authorized receipt authority_epoch {authority_epoch} is below required min_authority_epoch {min_authority_epoch}"
+            )
     elif decision in ALLOWED_REFUSAL_REASONS:
         if co_sigs != 0:
             raise BoundaryVerificationError(
                 "refused boundary receipt must have co_signatures_emitted == 0"
             )
-        if decision == "REFUSED_DISGUISED_DELEGATECALL" and op_flag == 0:
-            raise BoundaryVerificationError(
-                "contradictory REFUSED_DISGUISED_DELEGATECALL with reconstructed_op_flag == 0"
-            )
-        if decision == "REFUSED_DESTINATION_MISMATCH" and dest == rail.allowlisted_dest:
-            raise BoundaryVerificationError(
-                "contradictory REFUSED_DESTINATION_MISMATCH on allowlisted destination"
-            )
-        if decision == "REFUSED_OVER_POLICY_CAP" and 0 < amount <= rail.policy_cap:
-            raise BoundaryVerificationError(
-                "contradictory REFUSED_OVER_POLICY_CAP on in-bounds positive amount"
-            )
-        if decision == "REFUSED_INTENT_DIGEST_MISMATCH" and hmac.compare_digest(
-            approved_digest, wire_digest
-        ):
-            raise BoundaryVerificationError(
-                "contradictory REFUSED_INTENT_DIGEST_MISMATCH when digests match"
-            )
-        if decision == "REFUSED_SUBQUORUM" and approvals >= 2:
-            raise BoundaryVerificationError(
-                "contradictory REFUSED_SUBQUORUM when valid_ml_dsa_65_approvals >= 2"
-            )
+        if observable_reasons:
+            if decision != observable_reasons[0]:
+                raise BoundaryVerificationError(
+                    f"misattributed refusal reason: expected highest-precedence {observable_reasons[0]}, got {decision}"
+                )
+        else:
+            if decision not in (
+                "REFUSED_REPLAYED_NONCE",
+                "REFUSED_EXPIRED_APPROVAL",
+                "REFUSED_EPOCH_ROLLBACK",
+            ):
+                raise BoundaryVerificationError(
+                    f"contradictory refusal reason {decision} when all wire/policy/quorum invariants hold"
+                )
     else:
         raise BoundaryVerificationError(f"unknown decision code: {decision}")
 
@@ -1480,23 +1597,26 @@ def _parse_cli_uint(raw_val: str | None, name: str, minimum: int = 0) -> int | N
 
 def _load_seen_sessions(path: pathlib.Path | None) -> SeenSessionsStore:
     if path is None:
-        return SeenSessionsStore(frozenset(), frozenset())
+        return SeenSessionsStore(frozenset(), frozenset(), frozenset())
     raw = _read_bounded_text(path, "seen-sessions file", allow_empty=True)
     stripped = raw.strip()
     if not stripped:
-        return SeenSessionsStore(frozenset(), frozenset())
+        return SeenSessionsStore(frozenset(), frozenset(), frozenset())
     exact: set[str] = set()
     hex32: set[str] = set()
+    hex16: set[str] = set()
     if stripped[0] == "[":
         parsed = _parse_hardened_json(stripped, str(path))
         if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
             raise BoundaryVerificationError("seen-sessions JSON file must be an array of strings")
         for item in parsed:
-            tok, hex_norm = _parse_seen_entry(item)
+            tok, h32, h16 = _parse_seen_entry(item)
             exact.add(tok)
-            if hex_norm is not None:
-                hex32.add(hex_norm)
-        return SeenSessionsStore(frozenset(exact), frozenset(hex32))
+            if h32 is not None:
+                hex32.add(h32)
+            if h16 is not None:
+                hex16.add(h16)
+        return SeenSessionsStore(frozenset(exact), frozenset(hex32), frozenset(hex16))
     if stripped[0] in ("{", '"'):
         raise BoundaryVerificationError(
             "seen-sessions JSON file must be a JSON array of strings, not an object or scalar"
@@ -1505,11 +1625,13 @@ def _load_seen_sessions(path: pathlib.Path | None) -> SeenSessionsStore:
         item = line.strip()
         if not item or item.startswith("#"):
             continue
-        tok, hex_norm = _parse_seen_entry(item)
+        tok, h32, h16 = _parse_seen_entry(item)
         exact.add(tok)
-        if hex_norm is not None:
-            hex32.add(hex_norm)
-    return SeenSessionsStore(frozenset(exact), frozenset(hex32))
+        if h32 is not None:
+            hex32.add(h32)
+        if h16 is not None:
+            hex16.add(h16)
+    return SeenSessionsStore(frozenset(exact), frozenset(hex32), frozenset(hex16))
 
 
 def main() -> int:
@@ -1562,6 +1684,11 @@ def main() -> int:
         help="Maximum receipt age in seconds (requires --now-unix-secs; default when omitted: 86400)",
     )
     parser.add_argument(
+        "--min-authority-epoch",
+        default=None,
+        help="Minimum accepted authority_epoch floor for authorized receipts (default: 1)",
+    )
+    parser.add_argument(
         "--seen-sessions-file",
         type=pathlib.Path,
         default=None,
@@ -1580,6 +1707,7 @@ def main() -> int:
                     args.allow_single_seal_boundary,
                     args.now_unix_secs,
                     args.max_age_secs,
+                    args.min_authority_epoch,
                     args.seen_sessions_file,
                 )
             ):
@@ -1602,6 +1730,12 @@ def main() -> int:
             else _parse_cli_uint(args.max_age_secs, "--max-age-secs", minimum=1)
         )
         assert max_age_secs is not None
+        min_authority_epoch = (
+            1
+            if args.min_authority_epoch is None
+            else _parse_cli_uint(args.min_authority_epoch, "--min-authority-epoch", minimum=1)
+        )
+        assert min_authority_epoch is not None
         seen_sessions = _load_seen_sessions(args.seen_sessions_file)
 
         raw = _read_bounded_text(args.verify_receipt, "boundary receipt JSON")
@@ -1622,6 +1756,7 @@ def main() -> int:
             allow_single_seal_boundary=args.allow_single_seal_boundary,
             now_unix_secs=now_unix_secs,
             max_age_secs=max_age_secs,
+            min_authority_epoch=min_authority_epoch,
             seen_sessions=seen_sessions,
         )
         if mldsa_pin is not None:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-verify_decern_receipt.py (v1.3.0)
+verify_decern_receipt.py (v1.3.1)
 Standalone offline verifier for Decern Stage-0 Sepolia counterparty receipts.
 
 Requires only the Python 3 standard library (zero external dependencies) so
@@ -49,7 +49,7 @@ import sys
 import unicodedata
 from typing import Any, NoReturn
 
-VERIFIER_VERSION = "1.3.0"
+VERIFIER_VERSION = "1.3.1"
 
 RECEIPT_SCHEMA_V2 = "decern.stage0.counterparty_receipt.v2"
 BUNDLE_SCHEMA_V2 = "decern.stage0.trial_bundle.v2"
@@ -96,6 +96,10 @@ _WINDOWS_DEVICE_STEMS = frozenset(
 )
 MAX_WIRE_HEX_BYTES = 65_536
 MAX_RLP_TX_BYTES = 131_072
+MAX_EIP1559_MAX_FEE_PER_GAS_WEI = 500_000_000_000  # 500 gwei institutional fee cap
+MAX_EIP1559_GAS_LIMIT = 1_000_000  # 1,000,000 gas cap for institutional ERC-20/admin tx
+MAX_EIP2930_ACCESS_LIST_ENTRIES = 16
+MAX_EIP2930_STORAGE_KEYS_PER_ENTRY = 32
 MAX_JSON_DEPTH = 32
 MAX_INT_DIGITS = 40
 DEFAULT_MAX_AGE_SECS = 86_400
@@ -1354,7 +1358,13 @@ def _rlp_uint(item: tuple[str, bytes], max_bytes: int, label: str) -> int:
 
 def _validate_eip2930_access_list(list_bytes: bytes) -> None:
     cur = list_bytes
+    entry_count = 0
     while cur:
+        entry_count += 1
+        if entry_count > MAX_EIP2930_ACCESS_LIST_ENTRIES:
+            raise VerificationError(
+                f"EIP-2930 accessList exceeds policy cap of {MAX_EIP2930_ACCESS_LIST_ENTRIES} entries"
+            )
         entry, cur = _decode_rlp_item(cur)
         if entry[0] != "list":
             raise VerificationError("invalid EIP-2930 accessList entry")
@@ -1363,7 +1373,13 @@ def _validate_eip2930_access_list(list_bytes: bytes) -> None:
         if after_keys or addr_item[0] != "bytes" or len(addr_item[1]) != 20 or keys_item[0] != "list":
             raise VerificationError("invalid EIP-2930 accessList tuple")
         kcur = keys_item[1]
+        key_count = 0
         while kcur:
+            key_count += 1
+            if key_count > MAX_EIP2930_STORAGE_KEYS_PER_ENTRY:
+                raise VerificationError(
+                    f"EIP-2930 accessList entry exceeds policy cap of {MAX_EIP2930_STORAGE_KEYS_PER_ENTRY} storage keys"
+                )
             k_item, kcur = _decode_rlp_item(kcur)
             if k_item[0] != "bytes" or len(k_item[1]) != 32:
                 raise VerificationError("invalid EIP-2930 storage key")
@@ -1501,6 +1517,15 @@ def _verify_wire_proof_v2(
             raise VerificationError("unsigned EIP-1559 RLP chain_id is not Sepolia")
         if max_prio > max_fee or gas_lim == 0:
             raise VerificationError("invalid unsigned EIP-1559 fee ordering or zero gasLimit")
+        if verdict == "authorized":
+            if max_fee > MAX_EIP1559_MAX_FEE_PER_GAS_WEI:
+                raise VerificationError(
+                    f"authorized unsigned EIP-1559 maxFeePerGas {max_fee} exceeds policy cap {MAX_EIP1559_MAX_FEE_PER_GAS_WEI}"
+                )
+            if gas_lim > MAX_EIP1559_GAS_LIMIT:
+                raise VerificationError(
+                    f"authorized unsigned EIP-1559 gasLimit {gas_lim} exceeds policy cap {MAX_EIP1559_GAS_LIMIT}"
+                )
         if items[5][0] != "bytes" or len(items[5][1]) != 20 or items[5][1] == b"\x00" * 20:
             raise VerificationError("invalid unsigned EIP-1559 target contract address")
         to_hex = "0x" + items[5][1].hex()
@@ -1965,12 +1990,29 @@ def _normalize_seen_sessions(
 ) -> SeenSessionsStore | None:
     if seen_sessions is None:
         return None
+    raw_items: list[Any]
     if isinstance(seen_sessions, SeenSessionsStore):
-        return seen_sessions
+        if type(seen_sessions) is not SeenSessionsStore:
+            raise VerificationError("seen_sessions must be an exact SeenSessionsStore")
+        raw_items = []
+        for bucket in (
+            seen_sessions.exact_tokens,
+            seen_sessions.hex32_digests,
+            seen_sessions.hex16_sessions,
+        ):
+            if not isinstance(bucket, (set, frozenset, list, tuple)):
+                raise VerificationError("SeenSessionsStore fields must be string collections")
+            raw_items.extend(bucket)
+    elif isinstance(seen_sessions, (set, frozenset)):
+        raw_items = list(seen_sessions)
+    else:
+        raise VerificationError(
+            "seen_sessions must be None, SeenSessionsStore, set[str], or frozenset[str]"
+        )
     exact: set[str] = set()
     hex32: set[str] = set()
     hex16: set[str] = set()
-    for raw_item in seen_sessions:
+    for raw_item in raw_items:
         if type(raw_item) is not str:
             raise VerificationError("seen_sessions entry must be a string")
         tok, h32, h16 = _parse_seen_entry(raw_item)
@@ -2081,6 +2123,7 @@ def verify_single_receipt(
     allow_custom_signer: bool = False,
     now_unix_secs: int | None = None,
     max_age_secs: int = DEFAULT_MAX_AGE_SECS,
+    min_authority_epoch: int = 1,
     seen_sessions: SeenSessionsStore | set[str] | frozenset[str] | None = None,
     require_stage0_policy: bool = True,
     allow_legacy_v1: bool = False,
@@ -2094,6 +2137,12 @@ def verify_single_receipt(
         raise VerificationError("allow_legacy_v1 must be a bool")
     if type(max_age_secs) is not int or max_age_secs < 1 or max_age_secs > U64_MAX:
         raise VerificationError("max_age_secs must be an integer in [1, 2^64 - 1]")
+    if (
+        type(min_authority_epoch) is not int
+        or min_authority_epoch < 1
+        or min_authority_epoch > U64_MAX
+    ):
+        raise VerificationError("min_authority_epoch must be an integer in [1, 2^64 - 1]")
     if now_unix_secs is not None and (
         type(now_unix_secs) is not int or now_unix_secs < 0 or now_unix_secs > U64_MAX
     ):
@@ -2305,6 +2354,10 @@ def verify_single_receipt(
             ):
                 raise VerificationError(
                     "authorized v2 receipt cannot carry zero authority_epoch, session_id, or replay_nonce"
+                )
+            if iso_epoch < min_authority_epoch:
+                raise VerificationError(
+                    f"authorized v2 receipt authority_epoch {iso_epoch} is below required min_authority_epoch {min_authority_epoch}"
                 )
         _enforce_authorized_action_and_policy(
             asset_id=asset_id,
@@ -2622,6 +2675,11 @@ def main() -> int:
         help="Maximum receipt age in seconds (requires --now-unix-secs; default when omitted: 86400)",
     )
     parser.add_argument(
+        "--min-authority-epoch",
+        default=None,
+        help="Minimum accepted authority_epoch floor for authorized v2 receipts (default: 1)",
+    )
+    parser.add_argument(
         "--seen-sessions-file",
         type=pathlib.Path,
         default=None,
@@ -2647,6 +2705,12 @@ def main() -> int:
             else _parse_cli_uint(args.max_age_secs, "--max-age-secs", minimum=1)
         )
         assert max_age_secs is not None
+        min_authority_epoch = (
+            1
+            if args.min_authority_epoch is None
+            else _parse_cli_uint(args.min_authority_epoch, "--min-authority-epoch", minimum=1)
+        )
+        assert min_authority_epoch is not None
         # Validate CLI pin flags up front even if file does not exist or fails parsing
         _ = _resolve_cli_pins(
             args.pin_pubkey_sha256,
@@ -2671,6 +2735,10 @@ def main() -> int:
         if is_legacy_target and args.pin_slh_pubkey_sha256 is not None:
             raise VerificationError(
                 "cannot pass --pin-slh-pubkey-sha256 on legacy v1 receipt/bundle without pq_backup_seal"
+            )
+        if is_legacy_target and args.min_authority_epoch is not None:
+            raise VerificationError(
+                "cannot pass --min-authority-epoch on legacy v1 receipt/bundle without authority_epoch"
             )
 
         mldsa_pin, slh_pin = _resolve_cli_pins(
@@ -2740,6 +2808,7 @@ def main() -> int:
                     allow_custom_signer=False,
                     now_unix_secs=now_unix_secs,
                     max_age_secs=max_age_secs,
+                    min_authority_epoch=min_authority_epoch,
                     seen_sessions=seen_sessions,
                     require_stage0_policy=require_stage0_policy,
                     allow_legacy_v1=allow_v1_in_bundle,
@@ -2817,6 +2886,7 @@ def main() -> int:
                 allow_custom_signer=args.allow_custom_signer,
                 now_unix_secs=now_unix_secs,
                 max_age_secs=max_age_secs,
+                min_authority_epoch=min_authority_epoch,
                 seen_sessions=seen_sessions,
                 require_stage0_policy=require_stage0_policy,
                 allow_legacy_v1=args.allow_legacy_v1_receipt,
