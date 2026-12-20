@@ -1,22 +1,28 @@
-DECERN PUBLIC CHALLENGE ARTIFACTS MANIFEST v1.3.1 (SHA-256)
+DECERN BY PRIVINET PUBLIC VERIFICATION CHALLENGE MANIFEST v1.5.0 (SHA-256)
 ==============================================================================
-Generated (Pacific first): 2026-12-04 11:26 PT / 2026-12-04 19:26 UTC
-Release Version          : v1.3.1 (Round 3 verifier hardening + boundary documentation)
-Gate 1 (INRIA ProVerif)  : PASS (ProVerif 2.05, 6/6 queries proven true, exit 0; decern_boundary.pv unchanged from v1.3.0)
+Generated (Pacific first): 2026-12-19 19:20 PT / 2026-12-20 03:20 UTC
+Release Version          : v1.5.0 (Pluggable approver attestations, hash-chained sequences, 24-vector real PQC corpus, Circle official Sepolia USDC, Dockerized ProVerif 2.05, brand disambiguation)
+Gate 1 (INRIA ProVerif)  : PASS (ProVerif 2.05, 6/6 queries proven true, exit 0; reproducible in 1 command via Dockerfile.proverif / scripts/reproduce_proverif.sh)
   Query 1 RESULT         : RESULT not event(DecernReleasedDualSeal(tx(ch,tgt,rcpt,amt,op_delegatecall),ep_6,nonce_6)) is true.
   Query 2 RESULT         : RESULT not event(DecernReleasedDualSeal(tx(chain_mainnet,tgt,rcpt,amt,op),ep_6,nonce_6)) is true.
   Query 3 RESULT         : RESULT not event(DecernReleasedDualSeal(raw_tx,epoch_stale,nonce_6)) is true.
   Query 4 RESULT         : RESULT event(OfflineVerifierAcceptedReceipt(raw_tx,ep_6,nonce_6)) ==> event(DecernReleasedDualSeal(raw_tx,ep_6,nonce_6)) is true.
   Query 5 RESULT         : RESULT inj-event(DecernReleasedDualSeal(raw_tx_bytes,ep_6,nonce_6)) ==> ep_6 = epoch_active && ((inj-event(Approver1Approved(raw_tx_bytes,ep_6,nonce_6)) && inj-event(Approver2Approved(raw_tx_bytes,ep_6,nonce_6))) || (inj-event(Approver1Approved(raw_tx_bytes,ep_6,nonce_6)) && inj-event(Approver3Approved(raw_tx_bytes,ep_6,nonce_6))) || (inj-event(Approver2Approved(raw_tx_bytes,ep_6,nonce_6)) && inj-event(Approver3Approved(raw_tx_bytes,ep_6,nonce_6)))) is true.
   Query 6 RESULT         : RESULT event(HedgeVerifierAcceptedReceipt(raw_tx,ep_6,nonce_6)) ==> event(HedgeGateReleasedDualSeal(raw_tx,ep_6,nonce_6)) is true.
-Gate 2 (v1.3.1 Round 3)  : PASS (32/32 deterministic regression, Round 3 PoC fail-closed, and unit checks; 0 false accepts, 0 regressions)
-Gate 3 (Rust Workspace)  : PASS (280/280 tests across 49 suites from v1.3.0 baseline, 0 clippy warnings)
+Gate 2 (24-Vector PQC)   : PASS (24/24 real dual-PQC vectors verified offline in < 2.0s; real wire decoding, Ed25519/WebAuthn P-256/EIP-712 approver attestations, ML-DSA-65, SLH-DSA-SHA2-128s, sequence_number + previous_receipt_sha256 chain checks)
+Gate 3 (v1.3.1 Compat)   : PASS (100% backwards-compatible verification of archival v1.3.1 receipts: sample_authorized_receipt.json EXIT 0, sample_blocked_delegatecall_receipt.json EXIT 0, sample_tampered_receipt.json EXIT 1)
+Gate 4 (Reference Matrix): PASS (1,152-State Deterministic Policy & Tamper Reference Matrix: 6 authorized, 1,146 refused, 0 unauthorized co-signatures, 1,152/1,152 tamper mutations caught, EXIT 0)
 ==============================================================================
 FILENAME                                         BYTES  SHA256
+Dockerfile.proverif                               1133  aedabd993c24fe1ba14746d973c67d9557fe9bfbad3a4492cc09e9ffd71bb00b
+authorized_approvers.json                          954  60d691ad963e11511cd20d33a7063456764f7f42575ed0e50106b35f281a43c7
 decern_boundary.pv                               12972  17d6c42d1c6c43ddeabd44bbe0b059300e153649dab7dc08c9c14c176e94fc7d
+pqc_corpus_v15.json                             761585  a2e89e3a11900a158db36048fb7a07dce26388732e01e47554bd71ba9ef8f6b2
 sample_authorized_receipt.json                   29636  c14b79664857e49481b926d60b7012023a669a00ed74cdaba43deee9f3dd732d
 sample_blocked_delegatecall_receipt.json         29644  a811b12662d010d178d47d165043b61de425aad65eed2e3a5a3040a561b58b2c
 sample_tampered_receipt.json                     29636  0285a76771d04682856587a92ef50e47d86314cb7592dcb507e484dfbc9f39e6
-verify_decern_boundary.py                        67985  cb031f081fb3b7c3a9d65ff26722fbccbcfb51a860f2b958cedcdd96e5074d7d
-verify_decern_receipt.py                        115434  9bca4dd4792da1039cefa968f7ca4afc55561e81074592483db931f7c79fd66a
+scripts/reproduce_proverif.sh                     1348  28d5134a81e2d634acd4748110fb586fa582417cf66fdbe6d8806957b24f98f4
+verify_decern_boundary.py                        68519  007eb9826af05de76e872b0ef024d731d4eae627e2fd5859f033abeb09e580ad
+verify_decern_receipt.py                        163552  9223c5a9ebb9294f6a1c8a2402bb6d59b6e830aa72006a677813d0d110d29ada
+verify_pqc_corpus.py                              7287  5be4913c44ad7450e005c9ed7a19e129f2e46d88c8e56a21348f551e1a776117
 ==============================================================================

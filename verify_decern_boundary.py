@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """
-verify_decern_boundary.py (v1.3.1)
-Standalone Black-Box Boundary Invariant & Dual-PQ Signed Receipt Checker for Decern
+verify_decern_boundary.py (v1.5.0)
+Decern by PriviNet - 1,152-State Deterministic Policy & Tamper Reference Matrix
+& Dual-PQ Signed Boundary Receipt Checker
 
 Scope & Honesty Notice:
-  This zero-dependency Python 3.9+ script models and exhaustively checks the
-  public black-box authorization boundary rules described at:
+  This zero-dependency Python 3.9+ script implements the 1,152-State
+  Deterministic Policy & Tamper Reference Matrix for the public black-box
+  authorization boundary rules described at:
     - https://privinet.net/decern
     - https://privinet.net/decern-technical
     - https://privinet.net/decern-verification
+  (For real end-to-end NIST FIPS 204 ML-DSA-65 + NIST FIPS 205 SLH-DSA-SHA2-128s
+  + pluggable human approver attestation + raw wire-proof execution across 24
+  signed vectors, run verify_pqc_corpus.py.)
   When invoked with no arguments, it enumerates all 1,152 combinations of asset
   rails, caller wire mutations, quorum approval counts, replay/expiration/epoch
   states, intent-digest bindings, and caller credential states, verifying four
@@ -59,7 +64,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-VERIFIER_VERSION = "1.3.1"
+VERIFIER_VERSION = "1.5.0"
+PRODUCT_BRAND = "Decern by PriviNet"
 BOUNDARY_WIRE_TAG = "decern.boundary.wire.v1.3.1"
 BOUNDARY_SEAL_DOMAIN_TAG = "decern.boundary.receipt.seal.v1.2"
 BOUNDARY_SLH_DOMAIN_TAG = "decern.boundary.receipt.slh_dsa_sha2_128s.v1.3"
@@ -1531,20 +1537,21 @@ def run_exhaustive_check() -> int:
         ), f"Tampered (+1) not caught at state {total_states}"
         offline_tamper_catches += 1
 
-    print(f"DECERN BLACK-BOX BOUNDARY MODEL CHECKER v{VERIFIER_VERSION}")
-    print("=" * 68)
+    print(f"DECERN BY PRIVINET - 1,152-STATE DETERMINISTIC POLICY & TAMPER REFERENCE MATRIX (v{VERIFIER_VERSION})")
+    print("Note: Stateless policy/tamper matrix; run verify_pqc_corpus.py for 24-vector real dual-PQ signing checks.")
+    print("=" * 84)
     print(f"Exhaustive Cartesian states evaluated   : {total_states}")
     print(f"Authorized states (valid 2-of-3/3-of-3)  : {authorized_states}")
     print(f"Refused attack/mismatch/replay/rollback : {refused_states}")
     print(f"Unauthorized co-signatures emitted      : {unauthorized_cosigs}")
     print(f"Offline +1 tamper mutations caught      : {offline_tamper_catches}/{total_states}")
-    print("-" * 68)
+    print("-" * 84)
     print("INV-1 (Zero Caller Keys / No Bypass)    : PASS")
     print("INV-2 (Length-Prefixed Wire Binding)    : PASS")
     print("INV-3 (2-of-3 Quorum, Nonce & Epoch)    : PASS")
     print("INV-4 (Offline Receipt Tamper Check)    : PASS")
-    print("=" * 68)
-    print("RESULT: ALL 4 PUBLIC BLACK-BOX BOUNDARY INVARIANTS VERIFIED (EXIT 0).")
+    print("=" * 84)
+    print("RESULT: 1,152-STATE DETERMINISTIC POLICY & TAMPER REFERENCE MATRIX VERIFIED (EXIT 0).")
     return 0
 
 
@@ -1637,8 +1644,8 @@ def _load_seen_sessions(path: pathlib.Path | None) -> SeenSessionsStore:
 def main() -> int:
     parser = _FailClosedArgumentParser(
         description=(
-            f"Decern black-box boundary invariant checker (v{VERIFIER_VERSION}: "
-            "1152-state model + dual-PQ ML-DSA-65 & SLH-DSA-SHA2-128s receipt verifier)."
+            f"{PRODUCT_BRAND} - 1,152-State Deterministic Policy & Tamper Reference Matrix "
+            f"(v{VERIFIER_VERSION}, plus dual-PQ ML-DSA-65 & SLH-DSA-SHA2-128s boundary receipt verifier)."
         )
     )
     parser.add_argument(

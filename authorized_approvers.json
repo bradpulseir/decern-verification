@@ -1,0 +1,24 @@
+{
+  "schema": "decern.stage0.authorized_approvers.v1",
+  "issuer": "Decern by PriviNet",
+  "approvers": [
+    {
+      "approver_id": "approver-treasury-ed25519",
+      "role": "Treasury Controller (Ed25519 Hardware Key)",
+      "scheme": "ed25519",
+      "public_key_or_address": "7ed80cb50b2f57af6cea8bb505eda94078a6552592404d49c2e95e91be5f0187"
+    },
+    {
+      "approver_id": "approver-ciso-webauthn-p256",
+      "role": "CISO / Security Officer (FIDO2 WebAuthn P-256 YubiKey)",
+      "scheme": "ecdsa_p256_webauthn",
+      "public_key_or_address": "04d94b497e41b55ba517c64ffdd5b471b98096644106aa7ee70fcffc11f1d2eec88b58ffb8f6fd394bf58582464d6ef3fd9cdf093aac2608b9205bb813dc06e59d"
+    },
+    {
+      "approver_id": "approver-counsel-eip712",
+      "role": "General Counsel / Signer (EIP-712 Hardware Wallet)",
+      "scheme": "eip712",
+      "public_key_or_address": "0x3e2ed4092df06c61a6d34489437f8e1fdfd900fa"
+    }
+  ]
+}

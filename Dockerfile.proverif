@@ -1,0 +1,28 @@
+# Decern by PriviNet - 1-Command Reproducible INRIA ProVerif 2.05 Environment
+# Builds INRIA ProVerif 2.05 from official source and verifies all 6 symbolic queries
+# in decern_boundary.pv in under 60 seconds with zero local ProVerif installation.
+FROM debian:bookworm-slim
+
+ENV PROVERIF_VERSION=2.05
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    ocaml-nox \
+    gcc \
+    libc6-dev \
+    make \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/proverif
+RUN curl -fsSL "https://bblanche.gitlabpages.inria.fr/proverif/proverif${PROVERIF_VERSION}.tar.gz" -o proverif.tar.gz \
+    && tar -xzf proverif.tar.gz --strip-components=1 \
+    && rm -f proverif.tar.gz \
+    && ./build \
+    && install -m 0755 proverif /usr/local/bin/proverif
+
+WORKDIR /workspace
+COPY decern_boundary.pv /workspace/decern_boundary.pv
+
+ENTRYPOINT ["/bin/sh", "-c", "proverif /workspace/decern_boundary.pv | tee /tmp/proverif.out && test \"$(grep -c 'is true\\.' /tmp/proverif.out)\" -eq 6 && echo 'DECERN BY PRIVINET PROVERIF 2.05: 6/6 QUERIES PROVEN TRUE (EXIT 0)'"]
